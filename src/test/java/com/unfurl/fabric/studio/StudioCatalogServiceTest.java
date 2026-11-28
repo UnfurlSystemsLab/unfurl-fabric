@@ -1686,6 +1686,78 @@ class StudioCatalogServiceTest {
         });
     }
 
+    /**
+     * The assembly's open draft (LLD-fabric-studio-api, The open draft): the session most recently started or edited,
+     * kept by a save, and after an import the snapshot summary's session when imported, else the first, else none.
+     */
+    @Test
+    void namesTheAssemblysOpenDraftSoStudioCanReopenIt() {
+        StudioCatalogService service = StudioTestCatalog.service();
+        StudioCreateDraftCompositionResponse first = service.createDraftSession("tenant-a", "assembly-a",
+                new StudioCreateDraftCompositionRequest("tenant-a", "assembly-a", "sha256:catalog", "", "", "", "alice", "Alice"));
+        assertThat(openDraft(service)).as("starting a draft names it").isEqualTo(first.session().sessionId());
+
+        StudioCreateDraftCompositionResponse second = service.createDraftSession("tenant-a", "assembly-a",
+                new StudioCreateDraftCompositionRequest("tenant-a", "assembly-a", "sha256:catalog", "", "", "", "alice", "Alice"));
+        assertThat(openDraft(service)).as("a later draft takes over").isEqualTo(second.session().sessionId());
+        addComponent(service, first.session(), StudioTestCatalog.VALIDATION_SERVICE, 0);
+        assertThat(openDraft(service)).as("editing a draft makes it the open one").isEqualTo(first.session().sessionId());
+
+        service.saveDraft("tenant-a", "assembly-a", new StudioSaveDraftRequest("Checkout", "", "", "", "", 1));
+        assertThat(openDraft(service)).as("a save keeps the open draft").isEqualTo(first.session().sessionId());
+
+        StudioAssemblySnapshot saved = service.saveAssemblySnapshot("tenant-a", "assembly-a");
+        assertThat(service.loadAssemblySnapshot("tenant-a", "assembly-a", saved).assembly().currentSessionId())
+                .as("the summary's open draft is imported with it").isEqualTo(first.session().sessionId());
+        StudioAssemblySnapshot withoutOpenDraft = new StudioAssemblySnapshot(saved.tenantId(), saved.assemblyId(),
+                new StudioAssemblySummary("tenant-a", "assembly-a", "Checkout", "", "", "", "", 0, "not-imported"),
+                saved.layout(), saved.sessions(), List.of());
+        assertThat(service.loadAssemblySnapshot("tenant-a", "assembly-a", withoutOpenDraft).assembly().currentSessionId())
+                .as("otherwise the snapshot's first session").isEqualTo(saved.sessions().get(0).sessionId());
+        StudioAssemblySnapshot empty = new StudioAssemblySnapshot(saved.tenantId(), saved.assemblyId(), saved.assembly(),
+                saved.layout(), List.of(), List.of());
+        assertThat(service.loadAssemblySnapshot("tenant-a", "assembly-a", empty).assembly().currentSessionId())
+                .as("a snapshot without sessions leaves no open draft").isEmpty();
+        assertThat(openDraft(service)).isEmpty();
+    }
+
+    /**
+     * State saved before Fabric recorded the open draft names none; Fabric derives it at load as the session most
+     * recently edited, so a draft saved before keeps reopening (LLD-fabric-studio-api, The open draft).
+     */
+    @Test
+    void derivesTheOpenDraftOfStateSavedBeforeItWasRecorded(@TempDir Path dir) throws Exception {
+        StudioStateStore store = new StudioStateStore(dir.resolve("studio-state.json"));
+        StudioCatalogService service = StudioTestCatalog.service(store);
+        StudioCreateDraftCompositionResponse older = service.createDraftSession("tenant-a", "assembly-a",
+                new StudioCreateDraftCompositionRequest("tenant-a", "assembly-a", "sha256:catalog", "", "", "", "alice", "Alice"));
+        service.createDraftSession("tenant-a", "assembly-a",
+                new StudioCreateDraftCompositionRequest("tenant-a", "assembly-a", "sha256:catalog", "", "", "", "alice", "Alice"));
+        Thread.sleep(50); // the older draft is now edited last, at a strictly later time
+        addComponent(service, older.session(), StudioTestCatalog.VALIDATION_SERVICE, 0);
+        // Write the summary as Fabric saved it before the field existed: no open draft.
+        StudioStateStore.State saved = store.load();
+        Map<String, Map<String, StudioAssemblySummary>> withoutOpenDraft = new LinkedHashMap<>();
+        saved.assembliesByTenant().forEach((tenant, assemblies) -> {
+            Map<String, StudioAssemblySummary> stripped = new LinkedHashMap<>();
+            assemblies.forEach((id, s) -> stripped.put(id, new StudioAssemblySummary(s.tenantId(), s.assemblyId(),
+                    s.targetApplicationName(), s.defaultDeploymentTarget(), s.needsId(), s.deploymentShape(),
+                    s.currentCandidateId(), s.sceneRevision())));
+            withoutOpenDraft.put(tenant, stripped);
+        });
+        store.save(new StudioStateStore.State(saved.entriesByTenant(), withoutOpenDraft, saved.layoutsByTenant(),
+                saved.sessionsByTenant(), saved.filesByTenant(), saved.sessionFileLinksByTenant(),
+                saved.catalogSnapshotsByTenant(), saved.companionsByTenant(), saved.environmentsByTenant()));
+
+        assertThat(openDraft(new StudioCatalogService(store, null))).isEqualTo(older.session().sessionId());
+    }
+
+    /** The open draft Fabric records for tenant-a's assembly-a. */
+    private static String openDraft(StudioCatalogService service) {
+        return service.listAssemblies("tenant-a").assemblies().stream()
+                .filter(summary -> summary.assemblyId().equals("assembly-a")).findFirst().orElseThrow().currentSessionId();
+    }
+
     /** A catalog snapshot carrying an entry without a claim is refused whole, and the catalog is left as it was. */
     @Test
     void refusesACatalogSnapshotCarryingAnEntryWithoutAClaim() {

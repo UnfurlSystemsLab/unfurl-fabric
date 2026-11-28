@@ -95,6 +95,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashSet;
@@ -233,6 +234,8 @@ public final class StudioCatalogService {
                     companionsByTenant.put(tenant, new ConcurrentHashMap<>(records)));
             state.environmentsByTenant().forEach((tenant, environments) ->
                     environmentsByTenant.put(tenant, new ConcurrentHashMap<>(environments)));
+            assembliesByTenant.forEach((tenant, assemblies) -> assemblies.replaceAll((assembly, summary) ->
+                    withOpenDraft(summary, sessionsByTenant.getOrDefault(tenant, Map.of()).values())));
         }
     }
 
@@ -3397,7 +3400,8 @@ public final class StudioCatalogService {
                 safeRequest.needsId(),
                 safeRequest.deploymentShape(),
                 safeRequest.currentCandidateId(),
-                safeRequest.sceneRevision());
+                safeRequest.sceneRevision(),
+                previous == null ? "" : previous.currentSessionId());
         assemblies.put(assembly, saved);
         persist();
         StudioSaveDraftResponse response = new StudioSaveDraftResponse("SAVED", saved, List.of());
@@ -3472,6 +3476,14 @@ public final class StudioCatalogService {
         StudioAssemblySummary sourceAssembly = snapshot.assembly() == null
                 ? defaultAssemblySummary(tenant, assembly)
                 : snapshot.assembly();
+        // The open draft after import: the summary's when that session is imported, otherwise the snapshot's first
+        // session, otherwise none (LLD-fabric-studio-api, The open draft).
+        List<StudioDraftSession> importedSessions = snapshot.sessions() == null ? List.of() : snapshot.sessions();
+        String openDraft = importedSessions.stream().anyMatch(session -> session != null
+                        && sourceAssembly.currentSessionId().equals(session.sessionId()))
+                ? sourceAssembly.currentSessionId()
+                : importedSessions.stream().filter(java.util.Objects::nonNull).map(StudioDraftSession::sessionId)
+                        .findFirst().orElse("");
         StudioAssemblySummary normalizedAssembly = new StudioAssemblySummary(
                 tenant,
                 assembly,
@@ -3480,7 +3492,8 @@ public final class StudioCatalogService {
                 sourceAssembly.needsId(),
                 sourceAssembly.deploymentShape(),
                 sourceAssembly.currentCandidateId(),
-                sourceAssembly.sceneRevision());
+                sourceAssembly.sceneRevision(),
+                openDraft);
 
         StudioLayoutState sourceLayout = snapshot.layout() == null
                 ? storedLayoutOrInitial(tenant, assembly)
@@ -6159,6 +6172,24 @@ public final class StudioCatalogService {
     }
 
     /**
+     * Load-time rule (LLD-fabric-studio-api, The open draft): an assembly summary saved before Fabric recorded its open
+     * draft names none. Its open draft is derived by the field's own definition, the session most recently started or
+     * edited in the assembly (latest {@code updatedAt}, then session id), so a draft saved before keeps reopening.
+     */
+    private static StudioAssemblySummary withOpenDraft(StudioAssemblySummary summary, Collection<StudioDraftSession> sessions) {
+        if (!summary.currentSessionId().isBlank()) {
+            return summary;
+        }
+        return sessions.stream()
+                .filter(session -> summary.assemblyId().equals(session.assemblyId()))
+                .max(Comparator.comparing(StudioDraftSession::updatedAt).thenComparing(StudioDraftSession::sessionId))
+                .map(session -> new StudioAssemblySummary(summary.tenantId(), summary.assemblyId(),
+                        summary.targetApplicationName(), summary.defaultDeploymentTarget(), summary.needsId(),
+                        summary.deploymentShape(), summary.currentCandidateId(), summary.sceneRevision(), session.sessionId()))
+                .orElse(summary);
+    }
+
+    /**
      * Factory: the summary of an assembly Fabric has no record of (LLD-fabric-studio-api, Assembly records): its target
      * application named after it, and no deployment target, shape, needs or candidate, because none was chosen.
      */
@@ -6357,7 +6388,9 @@ public final class StudioCatalogService {
                 session.needsId(),
                 previous == null ? "" : previous.deploymentShape(),
                 session.currentCandidateId(),
-                Math.toIntExact(session.sceneRevision())));
+                Math.toIntExact(session.sceneRevision()),
+                // The session most recently started or edited is the assembly's open draft (LLD, The open draft).
+                session.sessionId()));
     }
 
     /**

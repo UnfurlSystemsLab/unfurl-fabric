@@ -203,6 +203,15 @@ the Studio server.
   - its deployment target and deployment shape are empty.
 - **No defaults are invented.** A created or saved assembly keeps the shape its request names, and is empty when the
   request names none. Fabric never defaults a shape, and Studio shows an empty one as "not provided by Fabric".
+- **The open draft.** `StudioAssemblySummary.currentSessionId` names the assembly's open draft. It is the session most
+  recently started or edited in the assembly; `currentCandidateId` and `sceneRevision` are that session's.
+  - **Kept or cleared.** A saved draft keeps it. It is empty for an assembly no draft has been started in.
+  - **An imported snapshot** keeps the snapshot summary's `currentSessionId` when that session was imported. Otherwise
+    it opens the snapshot's first session, in the order the snapshot lists them, and it is empty when the snapshot has
+    none.
+  - **State saved before this field** names no open draft. Fabric derives one at load by the same definition: the
+    assembly's session with the latest `updatedAt`, then the highest session id. So a draft saved before still reopens.
+  - **Studio reopens it** on load (Studio LLD §4.3 rule 6).
 - **Replacement candidates need a component.** They are asked for one component: a missing `componentNodeId` is
   `400 COMPONENT_NODE_REQUIRED`, never a default component.
 
