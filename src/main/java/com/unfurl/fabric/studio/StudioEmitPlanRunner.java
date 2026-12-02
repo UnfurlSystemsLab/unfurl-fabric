@@ -238,7 +238,6 @@ final class StudioEmitPlanRunner {
         }
         if (deployment && "local-compose".equals(source.kind())) options.put("packageRuntimeInputs", "true");
         else if (!"local-compose".equals(source.kind()) && options.containsKey("runtimeSettings")) throw new Refused("RUNTIME_SETTINGS_UNSUPPORTED", "Runtime settings require local-compose");
-        if (!deployment) options.remove("runtimeSettings");
         return new DeploymentTarget(source.kind(), source.environment(), source.region(), source.endpoint(), options, source.credentialRefs());
     }
 
