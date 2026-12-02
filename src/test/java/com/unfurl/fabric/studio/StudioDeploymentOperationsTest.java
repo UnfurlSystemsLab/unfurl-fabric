@@ -149,6 +149,46 @@ class StudioDeploymentOperationsTest {
         assertThat(persisted.status()).describedAs(persisted.message()).isEqualTo("CANCELLED"); assertThat(persisted.workloadSha256()).isEqualTo("a".repeat(64));
     }
 
+    /** Worker-wrapper guard refusals remain FAILED even after the outer execution marker, with no HTTP dispatch. */
+    @Test void workerWrapperRefusesBeforeDispatch(@TempDir Path root) throws Exception {
+        var requests = new AtomicInteger();
+        var endpoint = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        endpoint.createContext("/", exchange -> { requests.incrementAndGet(); exchange.sendResponseHeaders(500, -1); exchange.close(); });
+        endpoint.start();
+        try {
+            var target = new com.unfurl.deployment.policy.DeploymentTarget("test-target", "dev", null, null,
+                    java.util.Map.of("executionWorker", "worker"), java.util.List.of());
+            var local = new com.unfurl.deployment.spi.DeploymentAdapter() {
+                /** Descriptor permits apply only, allowing an unsupported action to exercise the wrapper guard. */
+                public Descriptor descriptor() { return new Descriptor("test-target", "1", java.util.Set.of(Action.APPLY), java.util.Set.of(), java.util.List.of()); }
+                /** No availability call should be needed for this direct guard regression. */
+                public Availability availability(com.unfurl.deployment.policy.DeploymentTarget target) { return new Availability(true, "test"); }
+                /** The selected worker must never fall back to local target execution. */
+                public Result execute(Command command) { throw new AssertionError("Local execution forbidden"); }
+            };
+            var profile = new com.unfurl.fabric.deploy.StudioDeploymentWorkers.Profile("worker",
+                    java.net.URI.create("http://127.0.0.1:" + endpoint.getAddress().getPort()), root.resolve("token"), true, java.util.Set.of("test-target"));
+            var wrapper = new com.unfurl.fabric.deploy.StudioDeploymentWorkers(root, java.util.List.of(profile)).select(local, "tenant-a", "dev", target);
+            var operations = new StudioDeploymentOperations(new StudioStateStore(root.resolve("state.json")));
+            for (var action : java.util.List.of(com.unfurl.deployment.spi.DeploymentAdapter.Action.STOP, com.unfurl.deployment.spi.DeploymentAdapter.Action.APPLY)) {
+                String id = UUID.randomUUID().toString();
+                operations.submit("tenant-a", "dev", id, "contract", "env", work -> {
+                    try {
+                        Path wrong = java.nio.file.Files.createDirectory(work.resolve("wrong"));
+                        var result = com.unfurl.fabric.deploy.StudioDeploymentApply.execute(wrapper, id, action, wrong, target);
+                        return result instanceof com.unfurl.deploy.spi.ApplyResult.Failed refused ? refused.detail() : null;
+                    } catch (Exception failed) { throw new RuntimeException(failed); }
+                });
+                awaitTerminal(operations);
+                var operation = operations.list("tenant-a", "dev").getFirst();
+                assertThat(operation.status()).isEqualTo("FAILED");
+                assertThat(operation.observations()).containsEntry("refusalCode", action == com.unfurl.deployment.spi.DeploymentAdapter.Action.STOP
+                        ? "WORKER_ACTION_UNSUPPORTED" : "WORKER_WORKSPACE_MISMATCH");
+            }
+            assertThat(requests.get()).isZero();
+        } finally { endpoint.stop(0); }
+    }
+
     /** Waits for a terminal journal transition with a bounded test deadline. */
     private static void awaitTerminal(StudioDeploymentOperations operations) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);

@@ -153,8 +153,15 @@ class StudioDeploymentEnvironmentsTest {
                 .isInstanceOfSatisfying(StudioDeploymentEnvironments.Invalid.class, invalid ->
                         assertThat(invalid.problems()).extracting(StudioDeploymentEnvironments.Problem::path)
                                 .containsExactly("target.options.runtimeBindingPath", "target.options.trustKeysPath"));
+        for (String option : List.of("deploymentInstance", "deploymentRevision")) {
+            var reserved = new StudioDeploymentEnvironment.Target("k8s", "local", null, null, Map.of(option, "operator-value"), List.of());
+            assertThatThrownBy(() -> environments.save("tenant-a", "reserved", request(0, reserved)))
+                    .isInstanceOfSatisfying(StudioDeploymentEnvironments.Invalid.class, invalid ->
+                            assertThat(invalid.problems()).extracting(StudioDeploymentEnvironments.Problem::path)
+                                    .contains("target.options." + option));
+        }
         assertThat(StudioDeploymentEnvironments.RESERVED_OPTIONS).containsExactlyInAnyOrder("fabricContractPath",
-                "substrateProfilePath", "runtimeBindingPath", "dcpRuntimeBundlePath", "componentArtifactsPath", "trustKeysPath");
+                "substrateProfilePath", "runtimeBindingPath", "dcpRuntimeBundlePath", "componentArtifactsPath", "trustKeysPath", "deploymentInstance", "deploymentRevision");
     }
 
     /** The bindings are handed to the binding reader with the tool's argument names. */

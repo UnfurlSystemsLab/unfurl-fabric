@@ -148,7 +148,7 @@ public final class StudioCatalogService {
     private final Map<String, Map<String, StudioAssetContent>> diagnosticArtifactsByTenant = new ConcurrentHashMap<>();
     private final Map<String, Map<String, StudioAssetContent>> exportArtifactsByTenant = new ConcurrentHashMap<>();
     private final Map<String, Map<String, CatalogEntry>> catalogEntriesByTenant = new ConcurrentHashMap<>();
-    /** Admitted companion jars per tenant, by coordinates (HLD-in-process-component-hosting Â§3); bytes in companionStore. */
+    /** Admitted companion jars per tenant, by coordinates (HLD-in-process-component-hosting §3); bytes in companionStore. */
     private final Map<String, Map<String, StudioCompanionRecord>> companionsByTenant = new ConcurrentHashMap<>();
     /** The tenants' deployment environments, by name (LLD-fabric-studio-api, Deployment Environments). */
     private final Map<String, Map<String, StudioDeploymentEnvironment>> environmentsByTenant = new ConcurrentHashMap<>();
@@ -695,7 +695,7 @@ public final class StudioCatalogService {
     }
 
     /**
-     * Companion admission (HLD-in-process-component-hosting Â§3): stores a companion jar's bytes and records its
+     * Companion admission (HLD-in-process-component-hosting §3): stores a companion jar's bytes and records its
      * coordinates for the tenant. Identical bytes again are idempotent; different bytes under admitted coordinates are
      * refused with {@code CATALOG_COMPANION_CONFLICT}, naming the stored file and hash, and the stored one is kept.
      * Companions are not composable, so they never enter the visual catalog.
@@ -876,7 +876,7 @@ public final class StudioCatalogService {
     /**
      * Factory: builds the runtime catalog entry for a component from the exact manifest text read from its artifact and
      * the SHA-256 computed from the artifact's bytes. Used at admission and to rebuild an entry from persisted Studio
-     * state; there is no fallback, so an entry exists only for a complete manifest (DCP HLD-C Â§3.10).
+     * state; there is no fallback, so an entry exists only for a complete manifest (DCP HLD-C §3.10).
      *
      * @param manifestYaml the {@code META-INF/unfurl-catalog.yaml} text read from the artifact.
      * @param artifactSha  the artifact hash, {@code sha256:<hex>} or bare hex.
@@ -2835,7 +2835,7 @@ public final class StudioCatalogService {
     /**
      * Projector: builds the recursive-projection view node for one catalog entry, named under Studio's own
      * {@code urn:unfurl:studio:} URI, with the entry's raw dependencies so the tree can draw its edges. It is a view
-     * for the navigator only (DCP HLD-C Â§3.10): it is never admitted, compiled, exported or reported as the
+     * for the navigator only (DCP HLD-C §3.10): it is never admitted, compiled, exported or reported as the
      * component's claim; compile uses {@link #catalogEntryForVisual}.
      */
     private Claim claimForEntry(StudioVisualCatalogEntry entry, Map<String, List<URI>> declaredChildren) {
@@ -3065,10 +3065,10 @@ public final class StudioCatalogService {
      * is what supplies them).
      *
      * <p>The matcher shares its capability-equality heuristic with
-     * {@link #connectionCandidates} â€” both code paths consult the same
+     * {@link #connectionCandidates} — both code paths consult the same
      * port descriptors and check {@code offer.capability.equals(need.capability)}.
-     * Pairwise complexity is NÂ² over draft component count, but the
-     * draft is fixture-sized in practice (â‰¤10 nodes) so the inner work
+     * Pairwise complexity is N² over draft component count, but the
+     * draft is fixture-sized in practice (≤10 nodes) so the inner work
      * is negligible.
      */
     private List<StudioPortConnectionEdge> derivePortConnections(
@@ -3243,7 +3243,7 @@ public final class StudioCatalogService {
 
     /**
      * Pull the raw {@code claim.dependencies.needs[]} strings off a
-     * catalog entry â€” we need the unparsed form to detect the
+     * catalog entry — we need the unparsed form to detect the
      * {@code ?owner=host} / {@code ?owner=fabric} markers that the
      * derived port matcher skips. The fixture catalog stores the claim
      * inside the visual manifest's metadata only for entries scanned
@@ -3282,7 +3282,7 @@ public final class StudioCatalogService {
 
     /**
      * Return the set of capability names whose declared {@code needs}
-     * carry an {@code ?owner=host} or {@code ?owner=fabric} marker â€”
+     * carry an {@code ?owner=host} or {@code ?owner=fabric} marker —
      * these are external dependencies and should not surface as in-scene
      * pipes. Detection mirrors the same skip logic in
      * {@link com.unfurl.fabric.matcher.CandidateValidator}.
@@ -3386,19 +3386,19 @@ public final class StudioCatalogService {
      * <p>Given a candidate catalog entry the operator is hovering, walks
      * the current draft projection and reports two kinds of edge:
      * <ul>
-     *   <li><b>connection</b> â€” an OFFERâ†”DEPENDENCY pairing between the
+     *   <li><b>connection</b> — an OFFER↔DEPENDENCY pairing between the
      *       candidate and an existing draft node. Direction is
      *       {@code CANDIDATE_OFFERS} when the candidate's offer satisfies
      *       a draft node's dependency, {@code CANDIDATE_NEEDS} when a
      *       draft node's offer satisfies the candidate's dependency.</li>
-     *   <li><b>replacement</b> â€” the candidate appears in some draft
+     *   <li><b>replacement</b> — the candidate appears in some draft
      *       node's {@code compatibleDescendants}, so it could substitute
      *       that slot wholesale instead of plugging into it.</li>
      * </ul>
      *
      * <p>Self-edges (candidate already in the draft) are suppressed. An
      * unknown candidate id is reported as an empty response with a
-     * warning rather than thrown â€” same pattern as
+     * warning rather than thrown — same pattern as
      * {@link #replacementCandidates(String, String, String)} so the UI's
      * hover handler doesn't have to special-case 4xx flows.
      */
@@ -3522,7 +3522,7 @@ public final class StudioCatalogService {
      * visual manifest's raw {@code ports} list, projecting each into a
      * tiny descriptor record. The capability name is derived from
      * {@code mapsTo} by stripping the {@code claim.offers.} / {@code
-     * claim.dependencies.} prefix written by {@link #visual} â€” that
+     * claim.dependencies.} prefix written by {@link #visual} — that
      * keeps this method symmetric with the projection side without
      * needing a separate capability accessor on the port map.
      */
@@ -4822,7 +4822,7 @@ public final class StudioCatalogService {
     }
 
     /**
-     * Finds the jars the contract's hosted in-process contracts pin (HLD-in-process-component-hosting Â§8), as the emitter
+     * Finds the jars the contract's hosted in-process contracts pin (HLD-in-process-component-hosting §8), as the emitter
      * reads them ({@code ProviderArtifactPin.fromExtensions(...).all()}), in the tenant's artifact store, under the file
      * names they were admitted with. Each hosted component's own jar also goes in {@code hostedCatalogJars}, where its
      * packaged configuration schema is read.
@@ -5445,7 +5445,7 @@ public final class StudioCatalogService {
      * Repository lookup: returns the runtime catalog entry backing a draft component. The entry is the one admitted or
      * scanned in this process, or, after a restart or snapshot load, the one rebuilt by parsing the manifest text the
      * visual entry kept from the artifact, accepted only when its recomputed claim hash equals the pinned one. Studio
-     * never builds a stand-in claim from visual metadata (DCP HLD-C Â§3.10).
+     * never builds a stand-in claim from visual metadata (DCP HLD-C §3.10).
      *
      * @param tenantId the tenant whose catalog the draft uses.
      * @param entry    the draft component's visual catalog entry.
@@ -5483,7 +5483,7 @@ public final class StudioCatalogService {
     }
 
     /**
-     * Companion resolution for compile (HLD-in-process-component-hosting Â§3): a hosted entry's
+     * Companion resolution for compile (HLD-in-process-component-hosting §3): a hosted entry's
      * {@code hosted_activation.companions} are resolved against the tenant's admitted companions, each with its stored
      * path so the shared-API check reads the admitted bytes. An entry the catalog scan already resolved, or one that
      * names no companions, is returned unchanged.
@@ -5665,7 +5665,7 @@ public final class StudioCatalogService {
     }
 
     /**
-     * Dependency audit of hosting (HLD-in-process-component-hosting Â§10): one row per hosted binding-plan entry with the
+     * Dependency audit of hosting (HLD-in-process-component-hosting §10): one row per hosted binding-plan entry with the
      * host edge (the placement and the child contract's consumer) and each pinned companion with its hash, read from
      * the compiled child contract. Empty when the candidate hosts nothing.
      */
@@ -5789,7 +5789,7 @@ public final class StudioCatalogService {
 
     /**
      * Bundle builder: delegates to {@link com.unfurl.fabric.compile.DcpRuntimeBundleWriter}, the one writer Studio and
-     * {@code fabric sign --dcp-runtime-bundle} share (HLD-in-process-component-hosting Â§7).
+     * {@code fabric sign --dcp-runtime-bundle} share (HLD-in-process-component-hosting §7).
      */
     private byte[] dcpRuntimeBundle(
             CompiledContract compiled,
@@ -6094,7 +6094,7 @@ public final class StudioCatalogService {
      */
     private List<StudioVisualCatalogEntry> scanCatalogManifests(String tenantId) {
         if (assetRoot == null) {
-            System.err.println("[studio] catalog scan: assetRoot is null â€” no real catalog");
+            System.err.println("[studio] catalog scan: assetRoot is null — no real catalog");
             return List.of();
         }
         if (!Files.isDirectory(assetRoot)) {
@@ -6139,7 +6139,7 @@ public final class StudioCatalogService {
         List<String> requiredCapabilities = requiredCapabilitiesFromClaim(claim);
         // Preserve the raw needs strings (with ?owner= markers intact) so
         // the projection's port-edge matcher can skip host- / fabric-owned
-        // dependencies â€” those are external and shouldn't render as
+        // dependencies — those are external and shouldn't render as
         // in-scene pipes.
         List<String> rawNeeds = claim == null || claim.dependencies() == null || claim.dependencies().needs() == null
                 ? List.of()
@@ -6323,11 +6323,11 @@ public final class StudioCatalogService {
      * renderer's supported primitive kinds. The mapping favours visual
      * distinction over fidelity:
      * <ul>
-     *   <li>{@code IN_PROCESS_LIBRARY}, {@code MODULAR_MONOLITH_MODULE} â†’ CUBE</li>
-     *   <li>{@code STANDALONE_JAVA_APP}, {@code SPRING_BOOT_SERVICE} â†’ CYLINDER</li>
-     *   <li>{@code REMOTE_MICROSERVICE} â†’ SPHERE</li>
-     *   <li>{@code CONTAINERIZED_SERVICE} â†’ GEAR</li>
-     *   <li>{@code MANAGED_EXTERNAL_ADAPTER} â†’ SHIELD</li>
+     *   <li>{@code IN_PROCESS_LIBRARY}, {@code MODULAR_MONOLITH_MODULE} → CUBE</li>
+     *   <li>{@code STANDALONE_JAVA_APP}, {@code SPRING_BOOT_SERVICE} → CYLINDER</li>
+     *   <li>{@code REMOTE_MICROSERVICE} → SPHERE</li>
+     *   <li>{@code CONTAINERIZED_SERVICE} → GEAR</li>
+     *   <li>{@code MANAGED_EXTERNAL_ADAPTER} → SHIELD</li>
      * </ul>
      */
     private static String fallbackShapeKindFor(String deploymentShapeName) {

@@ -69,13 +69,21 @@ public final class StudioDeploymentWorkers {
             public Availability availability(DeploymentTarget selected) { return worker.availability(scope, selected); }
             /** Pins the exact emitted tree and derived operation path before authenticated dispatch. */
             public Result execute(Command command) throws Exception {
-                if (!descriptor().actions().contains(command.action())) throw new IllegalArgumentException("Worker action unsupported");
-                Path expected = DeploymentWorkspace.operation(root, tenant, environment, command.operationId()).resolve("out");
-                if (!command.directory().equals(expected)) throw new IllegalArgumentException("Worker operation workspace mismatch");
-                DeploymentWorkspace.confined(root, expected);
-                var invocation = new DeploymentWorker.Invocation(scope, command.operationId(), command.target(), DeploymentWorkspace.digest(expected), command.action());
-                com.unfurl.fabric.studio.StudioPrivateFiles.write(expected.getParent().resolve("worker-dispatch.json"),
-                        StudioJson.mapper().writeValueAsBytes(Map.of("fingerprint", DeploymentWorkspace.invocationIdentity(invocation))), false);
+                DeploymentWorker.Invocation invocation;
+                try {
+                    if (!descriptor().actions().contains(command.action()))
+                        return new Result(false, "Worker action refused before dispatch", Map.of("refusalCode", "WORKER_ACTION_UNSUPPORTED"));
+                    Path expected = DeploymentWorkspace.operation(root, tenant, environment, command.operationId()).resolve("out");
+                    if (!command.directory().equals(expected))
+                        return new Result(false, "Worker workspace refused before dispatch", Map.of("refusalCode", "WORKER_WORKSPACE_MISMATCH"));
+                    DeploymentWorkspace.confined(root, expected);
+                    invocation = new DeploymentWorker.Invocation(scope, command.operationId(), command.target(), DeploymentWorkspace.digest(expected), command.action());
+                    com.unfurl.fabric.studio.StudioPrivateFiles.write(expected.getParent().resolve("worker-dispatch.json"),
+                            StudioJson.mapper().writeValueAsBytes(Map.of("fingerprint", DeploymentWorkspace.invocationIdentity(invocation))), false);
+                } catch (Exception refused) {
+                    // No request has left this process; private preparation errors cannot imply uncertain target effects.
+                    return new Result(false, "Worker preparation refused before dispatch", Map.of("refusalCode", "WORKER_PREPARATION_REFUSED"));
+                }
                 return worker.execute(invocation);
             }
         };
