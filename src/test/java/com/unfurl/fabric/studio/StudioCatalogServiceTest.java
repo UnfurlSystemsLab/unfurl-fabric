@@ -47,6 +47,32 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class StudioCatalogServiceTest {
+    /** End-to-end signing: a UI-provisioned key signs real draft contracts; only explicit public approval permits verification. */
+    @Test
+    void signsAndVerifiesWithProvisionedTenantKey(@TempDir Path dir) throws Exception {
+        StudioStateStore store = new StudioStateStore(dir.resolve("state").resolve("studio-state.json"));
+        StudioCatalogService service = flowfoundrySessionService(dir, store);
+        var created = flowfoundryDraftSession(service);
+        addComponent(service, created.session(), "uploaded:flow.jar", 0);
+        addComponent(service, created.session(), "uploaded:foundry.jar", 1);
+        var identity = service.generateSigningKey("tenant-a");
+        var result = service.compileCandidate("tenant-a", "assembly-flow", created.session().sessionId(),
+                new StudioCompileDraftCandidateRequest("tenant-a", "assembly-flow", created.session().sessionId(), 2, true, containerPolicy()));
+        assertThat(result.compileRecord().signed()).isTrue();
+        assertThat(result.signedContractArtifact()).isNotNull();
+        assertThat(service.verifyCompile("tenant-a", "assembly-flow", created.session().sessionId(), new StudioVerifyRequest(null, null, containerPolicy()))
+                .absentReason().code()).isEqualTo("TRUST_KEYS_UNAVAILABLE");
+        service.trustSigningKey("tenant-a", identity.fingerprint());
+        StudioCatalogService restarted = new StudioCatalogService(store, null);
+        assertThat(restarted.verifyCompile("tenant-a", "assembly-flow", created.session().sessionId(), new StudioVerifyRequest(null, null, containerPolicy()))
+                .available()).isTrue();
+        assertThat(restarted.signingKey("tenant-b").configured()).isFalse();
+        restarted.useEmitters(new com.unfurl.deploy.core.EmitterBootstrap(List.of(new com.unfurl.deploy.compose.ComposeEmitterProvider())));
+        restarted.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(dir, 0, null, null));
+        var plan = restarted.emitPlan("tenant-a", "assembly-flow", created.session().sessionId(), "local", Optional.of(containerPolicy()));
+        assertThat(plan.available()).as(String.valueOf(plan.absentReason())).isTrue();
+        assertThat(plan.artifacts()).isNotEmpty();
+    }
 
     @Test
     void listsCatalogVisualsPerTenant() {
@@ -967,6 +993,82 @@ class StudioCatalogServiceTest {
 
     // ---- P2d: the emit-plan preview (LLD-fabric-studio-api, StudioEmitPlanPreview) ----
 
+    /** Real signed realization is retained and applied through an injected port once; no external process is started. */
+    @Test void deploysPinnedSignedSnapshotThroughTargetPort(@TempDir Path dir) throws Exception {
+        KeyPair keys = generateStudioSigningKeyPair();
+        Path privateKey = writePrivateKeyPem(dir, "deployment-private.pem", keys);
+        Path publicKey = writePublicKeyPem(dir, "deployment-public.pem", keys);
+        Path trusted = Files.createDirectories(dir.resolve("deployment-trusted"));
+        writePublicKeyPem(trusted, "studio.pem", keys);
+        String beforePrivate = System.getProperty("unfurl.studio.signing.privateKey");
+        String beforePublic = System.getProperty("unfurl.studio.signing.publicKey");
+        String beforeTrust = System.getProperty("unfurl.studio.trust.keysDir");
+        try {
+            System.setProperty("unfurl.studio.signing.privateKey", privateKey.toString());
+            System.setProperty("unfurl.studio.signing.publicKey", publicKey.toString());
+            System.setProperty("unfurl.studio.trust.keysDir", trusted.toString());
+            var service = flowfoundrySessionService(dir, new StudioStateStore(dir.resolve("state.json")));
+            var calls = new java.util.concurrent.atomic.AtomicInteger();
+            var retained = new java.util.concurrent.atomic.AtomicReference<Path>();
+            var real = new com.unfurl.deploy.compose.ComposeEmitterProvider();
+            service.useEmitters(new com.unfurl.deploy.core.EmitterBootstrap(List.of(new com.unfurl.deploy.spi.EmitterProvider() {
+                /** Uses the actual target kind and emitter for deterministic signed realization. */
+                public String targetKind() { return real.targetKind(); }
+                /** Keeps real emit and verification, replacing only the external side effect through its port. */
+                public com.unfurl.deploy.spi.DeployEmitter create(com.unfurl.deploy.spi.EmitterConfig config) { return real.create(config); }
+                /** Test Adapter: records the retained apply directory without contacting Docker. */
+                public Optional<com.unfurl.deployment.spi.DeploymentAdapter> deploymentAdapter() {
+                    return Optional.of(new com.unfurl.deployment.spi.DeploymentAdapter() {
+                        /** Exposes only the apply action under test. */
+                        public Descriptor descriptor() { return new Descriptor("local-compose", "1", java.util.Set.of(Action.APPLY), java.util.Set.of(), List.of()); }
+                        /** Controlled prerequisite observation for this side-effect-free fixture. */
+                        public Availability availability(com.unfurl.deployment.policy.DeploymentTarget target) { return new Availability(true, "test host"); }
+                        /** Verifies that real emit produced the retained inputs before the host attempts apply. */
+                        public Result execute(Command command) {
+                            assertThat(command.directory().resolve("emit-manifest.json")).exists();
+                            assertThat(command.target().options().get("composeProject")).startsWith("studio-");
+                            retained.set(command.directory()); calls.incrementAndGet();
+                            return new Result(true, "test apply", Map.of());
+                        }
+                    });
+                }
+            })));
+            var created = flowfoundryDraftSession(service);
+            addComponent(service, created.session(), "uploaded:flow.jar", 0);
+            addComponent(service, created.session(), "uploaded:foundry.jar", 1);
+            service.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(dir, 0, null, null));
+            service.compileCandidate("tenant-a", "assembly-flow", created.session().sessionId(),
+                    new StudioCompileDraftCandidateRequest("tenant-a", "assembly-flow", created.session().sessionId(), 2, true, containerPolicy()));
+            var preview = service.emitPlan("tenant-a", "assembly-flow", created.session().sessionId(), "local", Optional.of(containerPolicy()));
+            assertThat(preview.available()).as(String.valueOf(preview.absentReason())).isTrue();
+            for (var secret : preview.requiredSecrets()) {
+                var status = service.deploymentSecretStatus("tenant-a", "local");
+                service.saveDeploymentSecret("tenant-a", "local", secret.name(), status.revision(), "synthetic-test-value".toCharArray());
+            }
+            String id = java.util.UUID.randomUUID().toString();
+            var request = new StudioCatalogService.DeploymentRequest("local", id, preview.provenance().contractHash(), preview.environmentSha256(), containerPolicy());
+            assertThatThrownBy(() -> service.deploySession("tenant-a", "assembly-flow", created.session().sessionId(),
+                    new StudioCatalogService.DeploymentRequest("local", id, request.contractHash(), "stale", containerPolicy())))
+                    .hasMessageContaining("DEPLOYMENT_STALE");
+            service.deploySession("tenant-a", "assembly-flow", created.session().sessionId(), request);
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+            String status;
+            do {
+                status = StudioJson.mapper().valueToTree(service.deploymentHistory("tenant-a", "local")).get(0).path("status").asText();
+                if (!status.equals("QUEUED") && !status.equals("RUNNING")) break;
+                Thread.sleep(10);
+            } while (System.nanoTime() < deadline);
+            assertThat(status).isEqualTo("SUCCEEDED");
+            service.deploySession("tenant-a", "assembly-flow", created.session().sessionId(), request);
+            assertThat(calls.get()).isEqualTo(1);
+            assertThat(retained.get().resolve("emit-manifest.json")).exists();
+        } finally {
+            restoreProperty("unfurl.studio.signing.privateKey", beforePrivate);
+            restoreProperty("unfurl.studio.signing.publicKey", beforePublic);
+            restoreProperty("unfurl.studio.trust.keysDir", beforeTrust);
+        }
+    }
+
     /**
      * The emit-plan preview refuses in order, under each step's code (unknown environment, no compile, unsigned, no trust
      * keys); with a signed compile and trusted keys it runs the real emit and reports the artifacts, the secret requests
@@ -1001,7 +1103,10 @@ class StudioCatalogServiceTest {
 
             assertThat(service.emitPlan("tenant-a", "assembly-flow", sessionId, "local", policy).absentReason().code())
                     .isEqualTo("ENVIRONMENT_UNKNOWN");
-            service.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(0, null, null));
+            var partial = localEnvironment(dir, 0, null, null);
+            var options = new java.util.HashMap<>(partial.target().options()); options.remove("runtimeSettings");
+            service.saveDeploymentEnvironment("tenant-a", "local", new StudioDeploymentEnvironmentRequest(0,
+                    new StudioDeploymentEnvironment.Target("local-compose", "local", null, null, options, List.of()), partial.bindings()));
             assertThat(service.emitPlan("tenant-a", "assembly-flow", sessionId, "local", policy).absentReason().code())
                     .isEqualTo("COMPILE_REQUIRED");
             compile(service, created.session());
@@ -1017,6 +1122,7 @@ class StudioCatalogServiceTest {
             StudioEmitPlanPreview plan = service.emitPlan("tenant-a", "assembly-flow", sessionId, "local", policy);
             assertThat(plan.available()).as(String.valueOf(plan.absentReason())).isTrue();
             assertThat(plan.targetKind()).isEqualTo("local-compose");
+            assertThat(plan.artifacts()).noneMatch(artifact -> artifact.path().startsWith("runtime-inputs"));
             assertThat(plan.provenance().contractHash()).isEqualTo(signed.contractHash());
             assertThat(plan.environmentRevision()).isEqualTo(1L);
             assertThat(plan.artifacts()).isNotEmpty().allSatisfy(artifact -> assertThat(artifact.sha256()).hasSize(64));
@@ -1035,7 +1141,7 @@ class StudioCatalogServiceTest {
             assertThat(service.emitPlan("tenant-a", "assembly-flow", sessionId, "local", policy))
                     .as("asked again, the cached answer").isSameAs(plan);
 
-            service.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(1, 45000, null));
+            service.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(dir, 1, 45000, null));
             StudioEmitPlanPreview saved = service.emitPlan("tenant-a", "assembly-flow", sessionId, "local", policy);
             assertThat(saved.environmentRevision()).isEqualTo(2L);
             assertThat(saved.runtimeBindings()).filteredOn(binding -> binding.capability() != null)
@@ -1044,14 +1150,14 @@ class StudioCatalogServiceTest {
             // Deleted and created again, the environment is at revision 1 again with other settings: the cached answer
             // for the first revision 1 is not served (the key is the content, not the revision).
             service.deleteDeploymentEnvironment("tenant-a", "local", 2);
-            service.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(0, 50000, null));
+            service.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(dir, 0, 50000, null));
             StudioEmitPlanPreview recreated = service.emitPlan("tenant-a", "assembly-flow", sessionId, "local", policy);
             assertThat(recreated.environmentRevision()).isEqualTo(1L);
             assertThat(recreated.environmentSha256()).isNotEqualTo(plan.environmentSha256()).hasSize(64);
             assertThat(recreated.runtimeBindings()).filteredOn(binding -> binding.capability() != null)
                     .allSatisfy(binding -> assertThat(binding.timeoutMs()).isEqualTo(50000));
 
-            service.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(1, null, new StudioDeploymentEnvironment.Identity(
+            service.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(dir, 1, null, new StudioDeploymentEnvironment.Identity(
                     "https://idp.example/realms/acme", Map.of("urn:unfurl:test:foundry", "foundry"), "tenant", "roles",
                     "permissions", "config://idp/token-endpoint", "config://idp/keys", "secret://idp/client", Map.of())));
             StudioEmitPlanPreview stray = service.emitPlan("tenant-a", "assembly-flow", sessionId, "local", policy);
@@ -1097,7 +1203,7 @@ class StudioCatalogServiceTest {
             String sessionId = created.session().sessionId();
             addComponent(service, created.session(), "uploaded:flow.jar", 0);
             addComponent(service, created.session(), "uploaded:foundry.jar", 1);
-            service.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(0, null, null));
+            service.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(dir, 0, null, null));
             service.compileCandidate("tenant-a", "assembly-flow", sessionId, new StudioCompileDraftCandidateRequest(
                     "tenant-a", "assembly-flow", sessionId, 2, true, containerPolicy()));
             Optional<StudioDeploymentPolicyDraft> policy = Optional.of(containerPolicy());
@@ -1169,18 +1275,35 @@ class StudioCatalogServiceTest {
     void deploymentEnvironmentsPersistAcrossRestarts(@TempDir Path dir) throws Exception {
         StudioStateStore store = new StudioStateStore(dir.resolve("state").resolve("studio-state.json"));
         StudioCatalogService service = new StudioCatalogService(store, null);
-        StudioDeploymentEnvironment saved = service.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(0, 45000, null));
+        StudioDeploymentEnvironment saved = service.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(dir, 0, 45000, null));
 
         StudioCatalogService restarted = new StudioCatalogService(store, null);
         assertThat(restarted.deploymentEnvironments("tenant-a")).containsExactly(saved);
         assertThat(restarted.deploymentEnvironments("tenant-b")).isEmpty();
     }
 
+    /** Bad lifecycle timeout strings are rejected while saving, before any asynchronous execution can be accepted. */
+    @Test void refusesInvalidRolloutTimeoutAtSave(@TempDir Path dir) throws Exception {
+        var service = new StudioCatalogService(new StudioStateStore(dir.resolve("state.json")), null);
+        var valid = localEnvironment(dir, 0, null, null);
+        for (String timeout : List.of("abc", "0", "601", "2147483648")) {
+            var options = new java.util.HashMap<>(valid.target().options()); options.put("rolloutTimeoutSeconds", timeout);
+            var request = new StudioDeploymentEnvironmentRequest(0,
+                    new StudioDeploymentEnvironment.Target("local-compose", "local", null, null, options, List.of()), valid.bindings());
+            assertThatThrownBy(() -> service.saveDeploymentEnvironment("tenant-a", "local", request)).isInstanceOf(StudioDeploymentEnvironments.Invalid.class);
+        }
+        assertThat(service.deploymentEnvironments("tenant-a")).isEmpty();
+    }
+
     /** A local-compose environment for the flow/foundry fixtures, at the expected revision. */
-    private static StudioDeploymentEnvironmentRequest localEnvironment(long expectedRevision, Integer timeoutMs,
-                                                                       StudioDeploymentEnvironment.Identity identity) {
+    private static StudioDeploymentEnvironmentRequest localEnvironment(Path dir, long expectedRevision, Integer timeoutMs,
+                                                                       StudioDeploymentEnvironment.Identity identity) throws IOException {
+        Path root = Files.createDirectories(dir.resolve("runtime-fixture"));
+        Files.createDirectories(root.resolve("profiles"));
+        Path workflows = Files.createDirectories(dir.resolve("runtime-workflows"));
+        Files.writeString(workflows.resolve("fixture.yaml"), "id: fixture\nsteps: []\n");
         return new StudioDeploymentEnvironmentRequest(expectedRevision,
-                new StudioDeploymentEnvironment.Target("local-compose", "local", null, null, Map.of(), List.of()),
+                new StudioDeploymentEnvironment.Target("local-compose", "local", null, null, Map.of("flowWorkflowsPath", workflows.toString(), "foundryDeploymentRootPath", root.toString(), "runtimeSettings", "{\"flow\":{\"image\":\"example/flow:test\"},\"foundry\":{\"image\":\"example/foundry:test\"}}"), List.of()),
                 new StudioDeploymentEnvironment.Bindings(Map.of(
                         "urn:unfurl:test:flow", "http://flow:8080", "urn:unfurl:test:foundry", "http://foundry:7979"),
                         timeoutMs, null, identity, List.of(), null, List.of()));
@@ -1684,6 +1807,78 @@ class StudioCatalogServiceTest {
             assertThat(reason.reasonCode()).isEqualTo("CHILD_CLAIM_CYCLE");
             assertThat(reason.message()).contains("com.unfurl:cycle-a:1.0.0").contains("com.unfurl:cycle-b:1.0.0");
         });
+    }
+
+    /**
+     * The assembly's open draft (LLD-fabric-studio-api, The open draft): the session most recently started or edited,
+     * kept by a save, and after an import the snapshot summary's session when imported, else the first, else none.
+     */
+    @Test
+    void namesTheAssemblysOpenDraftSoStudioCanReopenIt() {
+        StudioCatalogService service = StudioTestCatalog.service();
+        StudioCreateDraftCompositionResponse first = service.createDraftSession("tenant-a", "assembly-a",
+                new StudioCreateDraftCompositionRequest("tenant-a", "assembly-a", "sha256:catalog", "", "", "", "alice", "Alice"));
+        assertThat(openDraft(service)).as("starting a draft names it").isEqualTo(first.session().sessionId());
+
+        StudioCreateDraftCompositionResponse second = service.createDraftSession("tenant-a", "assembly-a",
+                new StudioCreateDraftCompositionRequest("tenant-a", "assembly-a", "sha256:catalog", "", "", "", "alice", "Alice"));
+        assertThat(openDraft(service)).as("a later draft takes over").isEqualTo(second.session().sessionId());
+        addComponent(service, first.session(), StudioTestCatalog.VALIDATION_SERVICE, 0);
+        assertThat(openDraft(service)).as("editing a draft makes it the open one").isEqualTo(first.session().sessionId());
+
+        service.saveDraft("tenant-a", "assembly-a", new StudioSaveDraftRequest("Checkout", "", "", "", "", 1));
+        assertThat(openDraft(service)).as("a save keeps the open draft").isEqualTo(first.session().sessionId());
+
+        StudioAssemblySnapshot saved = service.saveAssemblySnapshot("tenant-a", "assembly-a");
+        assertThat(service.loadAssemblySnapshot("tenant-a", "assembly-a", saved).assembly().currentSessionId())
+                .as("the summary's open draft is imported with it").isEqualTo(first.session().sessionId());
+        StudioAssemblySnapshot withoutOpenDraft = new StudioAssemblySnapshot(saved.tenantId(), saved.assemblyId(),
+                new StudioAssemblySummary("tenant-a", "assembly-a", "Checkout", "", "", "", "", 0, "not-imported"),
+                saved.layout(), saved.sessions(), List.of());
+        assertThat(service.loadAssemblySnapshot("tenant-a", "assembly-a", withoutOpenDraft).assembly().currentSessionId())
+                .as("otherwise the snapshot's first session").isEqualTo(saved.sessions().get(0).sessionId());
+        StudioAssemblySnapshot empty = new StudioAssemblySnapshot(saved.tenantId(), saved.assemblyId(), saved.assembly(),
+                saved.layout(), List.of(), List.of());
+        assertThat(service.loadAssemblySnapshot("tenant-a", "assembly-a", empty).assembly().currentSessionId())
+                .as("a snapshot without sessions leaves no open draft").isEmpty();
+        assertThat(openDraft(service)).isEmpty();
+    }
+
+    /**
+     * State saved before Fabric recorded the open draft names none; Fabric derives it at load as the session most
+     * recently edited, so a draft saved before keeps reopening (LLD-fabric-studio-api, The open draft).
+     */
+    @Test
+    void derivesTheOpenDraftOfStateSavedBeforeItWasRecorded(@TempDir Path dir) throws Exception {
+        StudioStateStore store = new StudioStateStore(dir.resolve("studio-state.json"));
+        StudioCatalogService service = StudioTestCatalog.service(store);
+        StudioCreateDraftCompositionResponse older = service.createDraftSession("tenant-a", "assembly-a",
+                new StudioCreateDraftCompositionRequest("tenant-a", "assembly-a", "sha256:catalog", "", "", "", "alice", "Alice"));
+        service.createDraftSession("tenant-a", "assembly-a",
+                new StudioCreateDraftCompositionRequest("tenant-a", "assembly-a", "sha256:catalog", "", "", "", "alice", "Alice"));
+        Thread.sleep(50); // the older draft is now edited last, at a strictly later time
+        addComponent(service, older.session(), StudioTestCatalog.VALIDATION_SERVICE, 0);
+        // Write the summary as Fabric saved it before the field existed: no open draft.
+        StudioStateStore.State saved = store.load();
+        Map<String, Map<String, StudioAssemblySummary>> withoutOpenDraft = new LinkedHashMap<>();
+        saved.assembliesByTenant().forEach((tenant, assemblies) -> {
+            Map<String, StudioAssemblySummary> stripped = new LinkedHashMap<>();
+            assemblies.forEach((id, s) -> stripped.put(id, new StudioAssemblySummary(s.tenantId(), s.assemblyId(),
+                    s.targetApplicationName(), s.defaultDeploymentTarget(), s.needsId(), s.deploymentShape(),
+                    s.currentCandidateId(), s.sceneRevision())));
+            withoutOpenDraft.put(tenant, stripped);
+        });
+        store.save(new StudioStateStore.State(saved.entriesByTenant(), withoutOpenDraft, saved.layoutsByTenant(),
+                saved.sessionsByTenant(), saved.filesByTenant(), saved.sessionFileLinksByTenant(),
+                saved.catalogSnapshotsByTenant(), saved.companionsByTenant(), saved.environmentsByTenant()));
+
+        assertThat(openDraft(new StudioCatalogService(store, null))).isEqualTo(older.session().sessionId());
+    }
+
+    /** The open draft Fabric records for tenant-a's assembly-a. */
+    private static String openDraft(StudioCatalogService service) {
+        return service.listAssemblies("tenant-a").assemblies().stream()
+                .filter(summary -> summary.assemblyId().equals("assembly-a")).findFirst().orElseThrow().currentSessionId();
     }
 
     /** A catalog snapshot carrying an entry without a claim is refused whole, and the catalog is left as it was. */

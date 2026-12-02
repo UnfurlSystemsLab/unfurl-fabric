@@ -27,6 +27,150 @@ class FabricCliAssemblyStorageTest {
             "--identity-verification-keys-ref", "config://acme/identity/verification-keys",
             "--identity-client-credentials-ref", "secret://acme/identity/flow-client");
 
+    /** Release forks preserve signed source/pins, survive restart, remain editable, and reject tampered or foreign inputs. */
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void forksVerifiedReleaseIntoEditableStudioDraft(boolean withIdentity, @TempDir Path dir) throws Exception {
+        Fixture f = fixture(dir, "foundry-only", withIdentity, true);
+        assertOk(publish(f));
+        byte[] originalManifest = Files.readAllBytes(release(f).resolve("manifest.json"));
+        String previousConfig = System.getProperty("unfurl.studio.publishedAssemblies");
+        String previousTrust = System.getProperty("unfurl.studio.trust.keysDir");
+        try {
+            String config = new ObjectMapper().writeValueAsString(List.of(Map.of("tenantId", "tenant-a", "id", "foundry",
+                    "repository", f.repository().toString(), "uri", URI, "version", "1.0.0")));
+            System.setProperty("unfurl.studio.publishedAssemblies", config);
+            System.setProperty("unfurl.studio.trust.keysDir", f.trust().toString());
+            var state = new com.unfurl.fabric.studio.StudioStateStore(dir.resolve("studio.json"));
+            var service = new com.unfurl.fabric.studio.StudioCatalogService(state, null);
+            assertThat(service.publishedAssemblies("tenant-a")).hasSize(1);
+            assertThat(service.publishedAssemblies("tenant-b")).isEmpty();
+            var request = new com.unfurl.fabric.studio.StudioPublishedAssemblies.ForkRequest("foundry", "Extended Foundry");
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.forkPublishedAssembly("tenant-b", "new", request))
+                    .hasMessageContaining("RELEASE_UNKNOWN");
+            // Exercise the real HTTP adapters as well as the application service.
+            com.unfurl.fabric.studio.StudioDraftSession session;
+            try (var server = new com.unfurl.fabric.studio.StudioServer("127.0.0.1", 0, service)) {
+                server.start();
+                String base = "http://127.0.0.1:" + server.port() + "/studio/tenants/tenant-a";
+                var http = java.net.http.HttpClient.newHttpClient();
+                var listing = http.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/published-assemblies"))
+                        .GET().build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+                assertThat(listing.statusCode()).as(listing.body()).isEqualTo(200);
+                assertThat(listing.body()).doesNotContain(f.repository().toString());
+                var opened = http.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/assemblies/extended/fork-release"))
+                        .header("Content-Type", "application/json")
+                        .POST(java.net.http.HttpRequest.BodyPublishers.ofString("{\"releaseId\":\"foundry\",\"displayName\":\"Extended Foundry\"}"))
+                        .build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+                assertThat(opened.statusCode()).as(opened.body()).isEqualTo(201);
+                session = service.draftSession("tenant-a", "extended", new ObjectMapper().readTree(opened.body()).path("session").path("sessionId").asText());
+            }
+            int catalogSize = service.listCatalogVisuals("tenant-a").entries().size();
+            // Read persisted state directly: listFiles would itself materialize a missing version and hide this regression.
+            var persisted = state.load();
+            assertThat(persisted.catalogSnapshotsByTenant().get("tenant-a").entrySet()).anySatisfy(item -> {
+                assertThat(item.getValue().catalogHash()).isEqualTo(session.baseCatalogHash());
+                assertThat(persisted.filesByTenant().get("tenant-a").get(item.getKey()).version()).isPositive();
+            });
+            var reused = service.forkPublishedAssembly("tenant-a", "second-fork", request).session();
+            assertThat(service.listCatalogVisuals("tenant-a").entries()).hasSize(catalogSize);
+            assertThat(reused.intentLog().stream().filter(event -> event.type().equals("ADD_COMPONENT")).map(event -> event.payload().get("catalogEntryId")).toList())
+                    .containsExactlyElementsOf(session.intentLog().stream().filter(event -> event.type().equals("ADD_COMPONENT")).map(event -> event.payload().get("catalogEntryId")).toList());
+            assertThat(session.compileRecords()).isEmpty();
+            assertThat(session.intentLog()).anyMatch(event -> event.type().equals("ADD_COMPONENT"));
+            assertThat(service.releaseOrigin("tenant-a", "extended")).containsEntry("uri", URI)
+                    .containsEntry("needsYaml", Files.readString(f.needs()));
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.forkPublishedAssembly("tenant-a", "extended", request))
+                    .hasMessageContaining("ASSEMBLY_EXISTS");
+            var restored = new com.unfurl.fabric.studio.StudioCatalogService(state, null);
+            assertThat(restored.releaseOrigin("tenant-a", "extended")).isEqualTo(service.releaseOrigin("tenant-a", "extended"));
+            var compiled = restored.compileCandidate("tenant-a", "extended", session.sessionId(),
+                    new com.unfurl.fabric.studio.StudioCompileDraftCandidateRequest("tenant-a", "extended", session.sessionId(),
+                            session.sceneRevision(), false, null));
+            assertThat(compiled.status()).as(String.valueOf(compiled)).isEqualTo("COMPILED");
+            // Extend the restored Foundry flavour with an ordinary catalog component and compile the new inventory.
+            CliTestFixtures.writeCatalogJar(f.catalog(), "flow-new.jar", "workflow.execute", "workflow.execute");
+            completeAdmissionManifest(f.catalog().resolve("flow-new.jar"));
+            var admission = restored.admit("tenant-a", new com.unfurl.fabric.studio.StudioCatalogAdmissionRequest("extended",
+                    List.of(new com.unfurl.fabric.studio.StudioComponentArtifactDraft("flow-new.jar", "", "",
+                            Base64.getEncoder().encodeToString(Files.readAllBytes(f.catalog().resolve("flow-new.jar")))))));
+            assertThat(admission.status()).isEqualTo("VERIFIED");
+            var add = new com.unfurl.fabric.studio.StudioIntentRequest();
+            add.baseRevision = session.sceneRevision(); add.type = "ADD_COMPONENT";
+            add.put("catalogEntryId", "uploaded:flow-new.jar");
+            assertThat(restored.applyIntent("tenant-a", "extended", session.sessionId(), add).status()).isEqualTo("VALID");
+            var extended = restored.compileCandidate("tenant-a", "extended", session.sessionId(),
+                    new com.unfurl.fabric.studio.StudioCompileDraftCandidateRequest("tenant-a", "extended", session.sessionId(),
+                            session.sceneRevision() + 1, false, null));
+            assertThat(extended.status()).as(String.valueOf(extended)).isEqualTo("COMPILED");
+            // Different bytes under the same claim identity cannot silently replace a released pin.
+            Path conflict = dir.resolve("conflict.jar");
+            Files.copy(f.catalog().resolve("agent.run.jar"), conflict);
+            Files.write(conflict, new byte[]{1}, StandardOpenOption.APPEND);
+            assertThat(restored.admit("tenant-a", new com.unfurl.fabric.studio.StudioCatalogAdmissionRequest("extended",
+                    List.of(new com.unfurl.fabric.studio.StudioComponentArtifactDraft("conflict.jar", "", "",
+                            Base64.getEncoder().encodeToString(Files.readAllBytes(conflict)))))).status()).isEqualTo("VERIFIED");
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> restored.forkPublishedAssembly("tenant-a", "conflict", request))
+                    .hasMessageContaining("RELEASE_ARTIFACT_CONFLICT");
+            assertThat(restored.releaseOrigin("tenant-a", "conflict")).isEmpty();
+            // Re-admit changed bytes at a released entry id: projection must recover, execution must refuse.
+            String releasedId = session.intentLog().stream().filter(event -> event.type().equals("ADD_COMPONENT"))
+                    .map(event -> event.payload().get("catalogEntryId").toString())
+                    .filter(id -> restored.listCatalogVisuals("tenant-a").entries().stream().anyMatch(entry -> entry.catalogEntryId().equals(id)
+                            && entry.catalogManifest().contains("agent.run"))).findFirst().orElseThrow();
+            assertThat(restored.admit("tenant-a", new com.unfurl.fabric.studio.StudioCatalogAdmissionRequest("extended",
+                    List.of(new com.unfurl.fabric.studio.StudioComponentArtifactDraft(releasedId.substring("uploaded:".length()), "", "",
+                            Base64.getEncoder().encodeToString(Files.readAllBytes(conflict)))))).status()).isEqualTo("VERIFIED");
+            var driftedProjection = restored.dynamicDcpProjection("tenant-a", "extended", session.sessionId());
+            assertThat(driftedProjection.warnings()).anyMatch(warning -> warning.contains("RELEASE_ARTIFACT_DRIFT"));
+            assertThat(restored.compileCandidate("tenant-a", "extended", session.sessionId(),
+                    new com.unfurl.fabric.studio.StudioCompileDraftCandidateRequest("tenant-a", "extended", session.sessionId(),
+                            session.sceneRevision() + 1, false, null)).reason()).isEqualTo("RELEASE_ARTIFACT_DRIFT");
+            assertThat(restored.resolveDeployment(new com.unfurl.fabric.studio.StudioDeploymentResolveRequest(null, null, null,
+                    "", false, null, "tenant-a", "extended", session.sessionId(), "", "")).reason()).isEqualTo("RELEASE_ARTIFACT_DRIFT");
+            Object originalPins = restored.releaseOrigin("tenant-a", "extended").get("artifactPins");
+            var remove = new com.unfurl.fabric.studio.StudioIntentRequest();
+            remove.type = "REMOVE_COMPONENT"; remove.baseRevision = session.sceneRevision() + 1;
+            remove.put("catalogEntryId", releasedId);
+            assertThat(restored.applyIntent("tenant-a", "extended", session.sessionId(), remove).status()).isEqualTo("VALID");
+            var readd = new com.unfurl.fabric.studio.StudioIntentRequest();
+            readd.type = "ADD_COMPONENT"; readd.baseRevision = session.sceneRevision() + 2;
+            readd.put("catalogEntryId", releasedId);
+            assertThat(restored.applyIntent("tenant-a", "extended", session.sessionId(), readd).status()).isEqualTo("VALID");
+            assertThat(restored.dynamicDcpProjection("tenant-a", "extended", session.sessionId()).warnings())
+                    .noneMatch(warning -> warning.contains("RELEASE_ARTIFACT_DRIFT"));
+            assertThat(restored.compileCandidate("tenant-a", "extended", session.sessionId(),
+                    new com.unfurl.fabric.studio.StudioCompileDraftCandidateRequest("tenant-a", "extended", session.sessionId(),
+                            session.sceneRevision() + 3, false, null)).status()).isEqualTo("COMPILED");
+            assertThat(restored.releaseOrigin("tenant-a", "extended").get("artifactPins")).isEqualTo(originalPins);
+            var replace = new com.unfurl.fabric.studio.StudioIntentRequest();
+            replace.type = "REPLACE_COMPONENT"; replace.baseRevision = reused.sceneRevision();
+            replace.put("oldCatalogEntryId", releasedId); replace.put("newCatalogEntryId", releasedId);
+            assertThat(restored.applyIntent("tenant-a", "second-fork", reused.sessionId(), replace).status()).isEqualTo("VALID");
+            var afterRestart = new com.unfurl.fabric.studio.StudioCatalogService(state, null);
+            assertThat(afterRestart.dynamicDcpProjection("tenant-a", "second-fork", reused.sessionId()).warnings())
+                    .noneMatch(warning -> warning.contains("RELEASE_ARTIFACT_DRIFT"));
+            // Make the state destination unwritable only after construction; jar staging can still complete.
+            Path blocked = dir.resolve("blocked.json");
+            var failing = new com.unfurl.fabric.studio.StudioCatalogService(new com.unfurl.fabric.studio.StudioStateStore(blocked), null);
+            Files.createDirectory(blocked);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> failing.forkPublishedAssembly("tenant-a", "rollback", request))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(failing.releaseOrigin("tenant-a", "rollback")).isEmpty();
+            Files.delete(blocked);
+            assertThat(failing.listCatalogVisuals("tenant-a").entries()).noneMatch(entry -> entry.catalogEntryId().startsWith("uploaded:release-"));
+            assertThat(Files.readAllBytes(release(f).resolve("manifest.json"))).isEqualTo(originalManifest);
+            Files.writeString(release(f).resolve("source/definition.yaml"), "tampered");
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> restored.forkPublishedAssembly("tenant-a", "tampered", request))
+                    .hasMessageContaining("hash mismatch");
+            assertThat(restored.releaseOrigin("tenant-a", "tampered")).isEmpty();
+        } finally {
+            if (previousConfig == null) System.clearProperty("unfurl.studio.publishedAssemblies");
+            else System.setProperty("unfurl.studio.publishedAssemblies", previousConfig);
+            if (previousTrust == null) System.clearProperty("unfurl.studio.trust.keysDir");
+            else System.setProperty("unfurl.studio.trust.keysDir", previousTrust);
+        }
+    }
+
     /** Verify all three families survive publication/reload; randomized signing retries retain exact original release bytes. */
     @ParameterizedTest @ValueSource(strings = {"flow-only", "foundry-only", "flow-foundry"})
     void publishesVerifiesAndRetriesWithoutReplacingBytes(String family, @TempDir Path dir) throws Exception {
@@ -209,6 +353,11 @@ class FabricCliAssemblyStorageTest {
      * (HLD-needs-driven-identity §4). The runtime component stays first so the source definition is built from it.
      */
     private Fixture fixture(Path dir, String family, boolean withIdentity) throws Exception {
+        return fixture(dir, family, withIdentity, false);
+    }
+
+    /** Strict admission fixtures add the required DCP metadata/refusals before compilation hashes their bytes. */
+    private Fixture fixture(Path dir, String family, boolean withIdentity, boolean strictAdmission) throws Exception {
         Path catalog = dir.resolve("catalog");
         List<String> runtimes = family.equals("flow-only") ? List.of("workflow.execute")
                 : family.equals("foundry-only") ? List.of("agent.run") : List.of("workflow.execute", "agent.run");
@@ -221,6 +370,11 @@ class FabricCliAssemblyStorageTest {
         if (withIdentity) {
             CliTestFixtures.writeIdentityProviderJar(catalog);
             capabilities.add("identity-context");
+        }
+        if (strictAdmission) {
+            try (var jars = Files.list(catalog)) {
+                for (Path jar : jars.filter(path -> path.toString().endsWith(".jar")).toList()) completeAdmissionManifest(jar);
+            }
         }
         Path needs = dir.resolve("needs.yaml");
         StringBuilder text = new StringBuilder("requiredCapabilities:\n");
@@ -248,6 +402,29 @@ class FabricCliAssemblyStorageTest {
                 "--definition", definitionFile.toString(), "--needs", needs.toString(), "--profile", "default"));
         return new Fixture(dir, dir.resolve("assemblies").resolve(family).resolve("test"), catalog, needs, signed,
                 CliSupport.defaultProfilePath(compiled), privateKey, publicKey, trust, dir.resolve("releases"));
+    }
+
+    /** Fixture Adapter: writes fully admissible component manifests while retaining every other jar resource. */
+    private void completeAdmissionManifest(Path path) throws Exception {
+        Map<String, byte[]> files = new LinkedHashMap<>();
+        try (JarFile jar = new JarFile(path.toFile())) {
+            for (var entry : jar.stream().filter(item -> !item.isDirectory()).toList()) {
+                files.put(entry.getName(), jar.getInputStream(entry).readAllBytes());
+            }
+        }
+        String manifest = "META-INF/unfurl-catalog.yaml";
+        ObjectNode wrapper = (ObjectNode) YAML.readTree(files.get(manifest));
+        ObjectNode claim = (ObjectNode) wrapper.path("claim");
+        claim.putObject("metadata").put("dcp_version", "0.2.0")
+                .put("claim_version", claim.path("identity").path("version").asText());
+        if (claim.path("refusals").isEmpty()) claim.putArray("refusals").addObject()
+                .put("concern", "unrelated-workload-hosting").put("rationale", "The owning runtime hosts unrelated execution");
+        files.put(manifest, YAML.writeValueAsBytes(wrapper));
+        try (var out = new java.util.jar.JarOutputStream(Files.newOutputStream(path))) {
+            for (var entry : files.entrySet()) {
+                out.putNextEntry(new java.util.jar.JarEntry(entry.getKey())); out.write(entry.getValue()); out.closeEntry();
+            }
+        }
     }
 
     /** Command helper: publish all required real inputs to the isolated local repository. */

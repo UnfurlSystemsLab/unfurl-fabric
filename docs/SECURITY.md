@@ -4,6 +4,21 @@
 
 ## Trust Boundaries
 
+Target-bound Studio deployment is an infrastructure side-effect boundary. When tenant membership
+is enforced, apply also requires a host-authorized user in `UNFURL_STUDIO_DEPLOYMENT_OPERATORS`
+(or `unfurl.studio.deployment.operators`). The trusted-network local mode keeps its existing
+unauthenticated behavior; do not expose it as an authenticated multi-tenant deployment service.
+Adapters run with their execution host's permissions, not the browser's. Never grant Studio an
+unrestricted Docker socket to make the availability probe pass. Private journals retain exact
+contract/environment hashes; raw process streams and exception details are not returned to UI.
+The optional dedicated worker uses mandatory bearer authentication on a private control network,
+an operator tenant allowlist, UUID-derived confined workspace paths and digest-pinned dispatch.
+HTTPS is required outside an explicitly trusted network. Platform profiles own worker endpoints
+and credential files; environments select an ID only. Its Docker socket confers host-level Docker
+authority, so this is a trusted platform executor rather than a tenant sandbox. Only the operation
+subdirectory and transient secret handoffs are shared; signing keys and the encrypted secret store
+remain unmounted. No application identity choice disables worker transport authentication.
+
 - Component artifacts and catalog manifests are untrusted inputs until scanned, hashed, and classified.
 - Operator needs, deployment policies, and trust policies are control-plane inputs.
 - Studio HTTP clients are not trusted unless protected by the surrounding deployment environment.
@@ -33,6 +48,23 @@ X-Unfurl-Tenant-Memberships
 ```
 
 ## Secrets
+
+Deployment secret provisioning uses the existing tenant authorization boundary. The local SecretResolver adapter
+keeps AES-GCM ciphertext and a separate owner-only master key in `studio-deployment-secrets/` beside Studio state.
+Back up this complete directory securely: deleting the master key makes saved values unreadable. API responses carry
+names and opaque edit revisions only; there is no plaintext read endpoint. UI password fields are cleared on submission
+and never written to browser storage. Values do not enter snapshots, emit previews, contracts, diagnostics, exports or
+command arguments. Local apply resolves only required names and deletes its owner-only temporary env file on exit.
+Secret saves do not update a running service or rotate an existing credential store automatically. Reuse existing
+encryption keys for existing installations. Access without identity remains restricted to the documented trusted
+network; authenticated deployments require gateway-enforced tenant membership and encrypted transport.
+
+Studio's tenant signing-key setup stores generated private material in owner-only `studio-signing/` storage beside
+the state file. It is excluded from assembly snapshots, exports and HTTP responses. Back up this directory securely
+with state; loss of it prevents further signing with that identity. The UI exposes public fingerprints and public-key
+downloads only. Generation does not imply trust: the operator explicitly approves the displayed public fingerprint.
+Tenant approval never edits operator-supplied signing keys or trust directories. Access uses the same trusted-network
+or authenticated gateway tenant membership boundary as the rest of Studio; do not expose an unauthenticated Studio.
 
 Fabric must not embed secret values in generated substrate profiles or contract metadata.
 

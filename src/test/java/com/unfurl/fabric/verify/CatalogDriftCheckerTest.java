@@ -13,6 +13,17 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class CatalogDriftCheckerTest {
+    /** Exact pins remain valid when a rebuilt jar with the same coordinates coexists; catalog ordering changes no verdict. */
+    @Test void findsExactPinnedHashAmongDuplicateCoordinates() {
+        CatalogEntry original = FabricTestFixtures.entry("storage-s3", "storage.put");
+        CatalogEntry rebuilt = new CatalogEntry(new ArtifactDescriptor(original.artifact().coordinates(),
+                original.artifact().packaging(), original.artifact().source(), "c".repeat(64), null),
+                original.claimDescriptor(), original.metadata(), original.localPath());
+        var contract = SigningTestFixtures.sampleCompiledContract();
+        assertThat(checker.check(contract, new Catalog(List.of(original, rebuilt))).clean()).isTrue();
+        assertThat(checker.check(contract, new Catalog(List.of(rebuilt, original))).clean()).isTrue();
+        assertThat(checker.check(contract, new Catalog(List.of(rebuilt))).clean()).isFalse();
+    }
     private final CatalogDriftChecker checker = new CatalogDriftChecker();
 
     @Test

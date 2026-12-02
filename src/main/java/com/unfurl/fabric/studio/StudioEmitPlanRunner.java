@@ -161,9 +161,20 @@ final class StudioEmitPlanRunner {
      * @return the refusal or the emit facts.
      */
     Outcome run(Inputs inputs) {
+        return run(inputs, null, (directory, target) -> {});
+    }
+
+    /** Template Method: retained deployment realization reuses preview verification and invokes apply only after emit. */
+    Outcome run(Inputs inputs, Path retainedWork, java.util.function.BiConsumer<Path, DeploymentTarget> afterEmit) {
+        return run(inputs, null, retainedWork, afterEmit);
+    }
+
+    /** Template Method: materializes immutable tenant inputs before the same shared emit/apply path used by CLI. */
+    Outcome run(Inputs inputs, com.unfurl.deployment.spi.DeploymentRuntimeInputs runtimeInputs, Path retainedWork,
+            java.util.function.BiConsumer<Path, DeploymentTarget> afterEmit) {
         Path work = null;
         try {
-            work = createWorkFolder();
+            work = retainedWork == null ? createWorkFolder() : Files.createDirectories(retainedWork);
             Path signedPath = write(work.resolve(SOURCE_SIGNED_CONTRACT), inputs.signedEnvelope());
             Path profilePath = write(work.resolve("substrate-profile.yaml"), inputs.profileBytes());
             Path bundlePath = write(work.resolve("dcp-runtime-bundle.zip"), bundle(inputs));
@@ -171,7 +182,8 @@ final class StudioEmitPlanRunner {
             Path pinned = inputs.pinnedJars().isEmpty() ? null : copyJars(work.resolve("component-artifacts"), inputs.pinnedJars());
             byte[] bindingYaml = bindings(inputs, work, hostedCatalog);
             Path bindingPath = write(work.resolve("runtime-binding.yaml"), bindingYaml);
-            DeploymentTarget target = EmitTargetInputs.forTarget(inputs.environment().target().deploymentTarget())
+            DeploymentTarget configured = runtimeTarget(inputs, runtimeInputs, work, retainedWork != null);
+            DeploymentTarget target = EmitTargetInputs.forTarget(configured)
                     .contract(signedPath)
                     .profile(profilePath)
                     .runtimeBinding(bindingPath)
@@ -184,6 +196,7 @@ final class StudioEmitPlanRunner {
                 return Outcome.refused(EMIT_SHAPE_UNSUPPORTED, unsupported.detail() + " (shapes " + unsupported.shapes() + ")");
             }
             EmitResult.Ok ok = (EmitResult.Ok) result;
+            afterEmit.accept(work.resolve("out"), target);
             return new Outcome(null, ok.manifest().targetKind(),
                     ok.artifacts().stream().map(a -> new StudioEmitPlanPreview.Artifact(
                             a.path().toString().replace('\\', '/'), a.kind().name(), a.sha256())).toList(),
@@ -196,10 +209,36 @@ final class StudioEmitPlanRunner {
         } catch (IOException io) {
             throw new IllegalStateException("the emit-plan preview could not use its temporary folder: " + io.getMessage(), io);
         } finally {
-            if (work != null) {
+            if (work != null && retainedWork == null) {
                 deleteRecursively(work);
             }
         }
+    }
+
+    /** Adapter: resolves immutable operator references for rendering; only retained deployment runs package inputs and stamp ownership. */
+    private static DeploymentTarget runtimeTarget(Inputs inputs, com.unfurl.deployment.spi.DeploymentRuntimeInputs repository,
+            Path work, boolean deployment) throws IOException {
+        DeploymentTarget source = inputs.environment().target().deploymentTarget();
+        Map<String, String> options = new LinkedHashMap<>(source.options());
+        Path root = Files.createDirectories(work.resolve("runtime-inputs"));
+        int index = 0;
+        for (var item : source.options().entrySet().stream().sorted(Map.Entry.comparingByKey()).toList()) {
+            if (!item.getKey().startsWith("runtimeInput.")) continue;
+            String key = item.getKey().substring("runtimeInput.".length());
+            if (!EmitTargetInputs.isOperatorPathOption(key) || source.options().containsKey(key))
+                throw new Refused("RUNTIME_INPUT_INVALID", "Bind exactly one immutable input or operator path for " + key);
+            if (repository == null) throw new Refused("RUNTIME_INPUT_UNAVAILABLE", "Runtime input repository is unavailable");
+            try { options.put(key, repository.materialize(inputs.tenant(), item.getValue(), root.resolve("input-" + index++)).toString()); }
+            catch (IOException invalid) { throw new Refused("RUNTIME_INPUT_INVALID", "Runtime input is unavailable or failed verification: " + key); }
+            options.remove(item.getKey());
+        }
+        if (deployment && "k8s".equals(source.kind())) {
+            options.put("deploymentInstance", com.unfurl.fabric.deploy.DeploymentIdentity.instance(inputs.tenant(), inputs.environment().name()));
+            options.put("deploymentRevision", inputs.signed().canonicalHash());
+        }
+        if (deployment && "local-compose".equals(source.kind())) options.put("packageRuntimeInputs", "true");
+        else if (!"local-compose".equals(source.kind()) && options.containsKey("runtimeSettings")) throw new Refused("RUNTIME_SETTINGS_UNSUPPORTED", "Runtime settings require local-compose");
+        return new DeploymentTarget(source.kind(), source.environment(), source.region(), source.endpoint(), options, source.credentialRefs());
     }
 
     /** Step: the DCP runtime bundle, signed by Studio's signer exactly as compile writes it. */

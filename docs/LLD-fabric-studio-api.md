@@ -1,5 +1,76 @@
 # LLD: Fabric Studio API
 
+## Target-bound deployment operations
+
+GET `deployment-targets` lists the platform-installed adapter schemas by kind. Manage environments
+uses these declarations for kind suggestions and target option fields. The application catalog
+never supplies these adapters. Fixture mode refuses operation execution explicitly.
+When Studio membership enforcement is enabled, side effects also require the authenticated user
+in host `unfurl.studio.deployment.operators` / `UNFURL_STUDIO_DEPLOYMENT_OPERATORS` (comma-separated).
+Membership without operator authorization may read history but cannot apply. The existing
+trusted-network path remains the documented unauthenticated local-development path.
+
+The existing deployment environment remains the target/binding configuration source. Tenant-authorized
+GET `deployment-environments/{name}/capabilities` returns the installed descriptor and prerequisite
+availability; GET `deployment-environments/{name}/deployments` returns durable operation history.
+POST `assemblies/{assembly}/sessions/{session}/deployments` accepts `{environment, operationId,
+contractHash, environmentHash}`. The ID is a UUID. Exact current signed compile and environment
+hashes must match; stale requests refuse before dispatch. The host must have the target execution
+tools and permissions; an emit-only provider cannot deploy.
+
+The request also carries the current optional `deploymentPolicy`, with the same wire model used
+by compile/preview, so a policy-specific signed record remains deployable and a changed policy
+is refused as stale. Prerequisite probes run outside the Studio service lock; freshness is checked
+again under that lock before accepting the operation.
+
+`StudioDeploymentOperations` owns a bounded two-thread executor and private atomic journals beside
+Studio state under `studio-deployments`. An OS lock serializes effects per tenant/environment;
+retries reuse one ID and identical snapshots, while reused IDs with different hashes fail.
+Inputs/outputs are retained per operation; preview directories are still deleted. Compose uses
+a stable tenant/environment project name, separate from Studio's development dependency project.
+States are QUEUED, RUNNING, SUCCEEDED, FAILED, UNKNOWN. Missing execution ownership after restart
+is UNKNOWN, not fabricated rollback or success. No automatic retry is performed after uncertainty.
+History is deployment-operation evidence only, not observed resource health.
+
+The worker reruns real emit preflight and then invokes the installed target port. Compose uses the
+existing scoped secret bridge. Other targets refuse required application secrets until a target
+secret-delivery adapter is configured; credential references alone do not establish provisioning.
+No raw process output or exception detail is returned to the browser. This embedded executor does
+not implement cancellation, health inspection, lifecycle removal or performance tests.
+
+### Platform execution workers
+
+`UNFURL_STUDIO_DEPLOYMENT_WORKERS` (or `unfurl.studio.deployment.workers`) is an operator-owned
+JSON array of profiles: `{id, endpoint, tokenFile, trustedNetwork, kinds}`. The environment selects
+only `target.options.executionWorker`; discovery adds this optional input to installed target schemas.
+An unknown profile refuses, without local fallback. HTTPS is mandatory unless `trustedNetwork`
+explicitly permits HTTP on an isolated network. Token files are private and never reach the browser.
+The initial topology requires identical absolute state roots shared between controller and worker.
+
+`DeploymentWorkerMain` is the separate composition root. Required host settings are
+`UNFURL_WORKER_STATE_ROOT`, `UNFURL_WORKER_CREDENTIAL_ROOT`, `UNFURL_WORKER_TOKEN_FILE`,
+`UNFURL_WORKER_TENANTS` and `UNFURL_WORKER_KINDS` (comma-separated explicit allowlists),
+`UNFURL_WORKER_BIND`, `UNFURL_WORKER_PORT`, and `UNFURL_WORKER_DELIVERY` (`native` or `named-volume`).
+Named-volume delivery also requires `UNFURL_WORKER_VOLUME`. It retains original emitted artifacts
+and writes a separate Compose delivery file mapping read-only directory binds to named-volume
+subpaths. Unsupported mounts refuse; all workload inputs must remain within the digest-pinned plan
+tree. Native mode explicitly assumes daemon-visible native paths while enforcing the same scope.
+Named-volume startup inspects its own container's mount declaration through the selected Docker
+daemon and refuses a mismatched volume, destination or operation subpath before serving requests.
+Kubernetes credentials must be confined to the operator credential root.
+
+Worker POST `/v1/availability` and `/v1/apply` require a bearer token before interpreting payloads.
+Apply checks tenant allowlist, UUID-derived path, plan digest, manifest and controller-journal
+provenance, then takes `worker-environment.lock`, separate from controller ownership. A stamped
+request with no result is uncertain and cannot replay. Matching completed requests return the
+durable sanitized result. Controller history reconciles matching dispatch/request/result journals
+after transport loss without repeating effects. This is apply evidence, never runtime health.
+
+See `unfurl-ui/docker-compose.worker.yml` for explicit local Docker opt-in. Only the dedicated
+worker mounts the Docker socket and operation subdirectory; it does not mount Studio signing keys
+or the encrypted secret store. Private apply-time secret handoff files live within the operation
+workspace and are removed after dispatch. The worker has no published host port.
+
 Fabric Studio API is served by `com.unfurl.fabric.studio.StudioServer`. It uses the JDK `HttpServer` and JSON records, not generated OpenAPI.
 
 The Flowfoundry export runbook may generate OpenAPI and Swagger UI artifacts for deployed operator/client endpoints
@@ -203,6 +274,15 @@ the Studio server.
   - its deployment target and deployment shape are empty.
 - **No defaults are invented.** A created or saved assembly keeps the shape its request names, and is empty when the
   request names none. Fabric never defaults a shape, and Studio shows an empty one as "not provided by Fabric".
+- **The open draft.** `StudioAssemblySummary.currentSessionId` names the assembly's open draft. It is the session most
+  recently started or edited in the assembly; `currentCandidateId` and `sceneRevision` are that session's.
+  - **Kept or cleared.** A saved draft keeps it. It is empty for an assembly no draft has been started in.
+  - **An imported snapshot** keeps the snapshot summary's `currentSessionId` when that session was imported. Otherwise
+    it opens the snapshot's first session, in the order the snapshot lists them, and it is empty when the snapshot has
+    none.
+  - **State saved before this field** names no open draft. Fabric derives one at load by the same definition: the
+    assembly's session with the latest `updatedAt`, then the highest session id. So a draft saved before still reopens.
+  - **Studio reopens it** on load (Studio LLD §4.3 rule 6).
 - **Replacement candidates need a component.** They are asked for one component: a missing `componentNodeId` is
   `400 COMPONENT_NODE_REQUIRED`, never a default component.
 
@@ -365,6 +445,33 @@ compiler debug symbols and must not be required by production handoff consumers.
 Signing requires an operator-configured Studio signing key pair; when signing is
 requested without configured keys, Studio emits unsigned artifacts with an
 explicit warning rather than fabricating a signature.
+
+Unexpected Studio storage I/O failures return a JSON `500 STUDIO_STORAGE_FAILED` response and record the underlying
+exception in server logs; the handler must not close the socket without a response. The client displays this failure
+and clears the prior compile result when a new compile starts, so a failed signed compile cannot appear successful.
+
+Catalog-drift verification matches a selection by coordinates and SHA-256 together. Several admitted jars can share
+coordinates; the exact pinned hash remaining present is clean, regardless of catalog order. Report hash drift only
+when the coordinates exist but no entry has the pinned bytes; absent coordinates remain missing. This changes no
+signature or trust check and never accepts replacement bytes for a missing pinned artifact.
+
+### Signing-key setup from Studio
+
+`GET /studio/tenants/{tenantId}/signing-key` returns `{configured, source, fingerprint, publicKeyPem, trusted, trustManagedByOperator}`.
+`source` is `OPERATOR`, `TENANT` or `NONE`. No response includes private material or host paths.
+`POST` to the same route generates a tenant P-256 identity once; repeated calls return that identity without rotation.
+Host-configured keys cannot be replaced. Durable Studio state is required; failures are explicit, never ephemeral keys.
+The signing-key repository port delegates signing to the existing DCP/Fabric signer. Its filesystem adapter uses a
+SHA-256 tenant partition under `studio-signing/` beside the state file, owner-only directories/files, and a staged
+write renamed into place. Snapshots never carry signing keys. Back up this separate directory with Studio state.
+
+`POST /studio/tenants/{tenantId}/signing-key/trust` with `{fingerprint}` explicitly approves the current generated public
+key for that tenant's verification/emit trust directory. A mismatched fingerprint is refused. Generation alone grants
+no trust. Operator-provided signing keys and trust directories retain priority; UI approval cannot mutate host trust.
+Both routes use the existing tenant authorization boundary (with signed identity, membership is required; without it,
+the documented trusted-network access applies). These are tenant authoring operations, not host key administration.
+Compile and emit use the same effective tenant signer; emit caching fingerprints its durable key file as well as trust.
+
 
 `StudioCreateDraftCompositionRequest` accepts optional `catalogFileId` and `displayName`. When `catalogFileId` is
 present, Fabric resolves the selected tenant catalog file, sets the draft `baseCatalogHash` from that file's immutable
@@ -622,6 +729,34 @@ Studio's client always sends the tenant and assembly of its scope.
 - Filesystem mode has no draft, and its selections carry an empty `catalogEntryId`.
 
 ## Deployment Environments [P2d]
+
+### Deployment secret provisioning
+
+For a saved `local-compose` environment, `GET /studio/tenants/{tenant}/deployment-environments/{name}/secrets` returns
+`{revision, configuredNames}` only. `PUT .../secrets/{secretName}` accepts `{expectedRevision, value}`;
+`DELETE` accepts `expectedRevision` as a query parameter. Revisions are random opaque tokens, not value hashes; the
+initial token is empty. Stale writes return `409 SECRET_REVISION_CONFLICT`. Names match `[A-Z_][A-Z0-9_]{0,127}`;
+values are nonempty UTF-8 text up to 16 KiB without NUL or line endings (Compose env inputs). Errors never echo values.
+Unknown environments and unsupported targets are refused. Routes use the existing tenant authorization boundary and
+`Cache-Control: no-store`. There is no plaintext GET. Ephemeral servers refuse provisioning.
+
+`StudioDeploymentSecrets` extends the neutral substrate `SecretResolver` port. Exact references are
+`secret://<tenant>/deployment-environments/<environment>/<name>`, requiring matching `ExecutionContext.tenantId`.
+The local adapter AES-GCM encrypts each environment map with tenant/environment associated data. The owner-only master
+key and ciphertext live under `studio-deployment-secrets/` beside state; back up both together. Snapshots, diagnostics,
+exports, signing identities and emit previews carry no values. Deleting an environment does not implicitly erase its
+secret store; explicit secret removal is supported and names remain scoped to the tenant/environment for reuse.
+
+The emit Secret requests card supplies empty password inputs and configured/missing status for `local-compose-env`.
+Save clears the input, including on error. Scope changes discard pending results; browser persistence is forbidden.
+Secret changes never recompile or change preview hashes. Missing values do not prevent preview: they block apply.
+
+For single-target apply, `fabric apply` and `fabric deploy` accept `--studio-tenant`, `--studio-environment` and optional
+`--studio-state-path` (defaults to Studio's configured state path). Only `local-compose` is supported, mutually exclusive
+with an operator `secretsFile`. The bridge checks the environment exists and resolves only `emit-manifest.json`'s
+required names. Missing values refuse before apply. A protected temporary Compose env file is passed through the
+existing `secretsFile` target option and deleted in `finally`, including dry-run/failure. Stitched apply refuses these
+flags until a per-target scope is defined. The apply worker must have access to the same secret store as Studio.
 
 A deployment environment is what an emit needs besides the contract: where it runs, and the operator's settings for its
 runtime bindings. Studio keeps the tenant's environments, so the emit-plan preview (*StudioEmitPlanPreview*) never asks
@@ -1126,3 +1261,38 @@ unfurl-ui/packages/fabric-validation-client/src/httpClient.ts
 ```
 
 When changing server routes or record shapes, update the TypeScript client and its tests in the same change.
+
+## Published assemblies: create editable draft
+Host configuration `unfurl.studio.publishedAssemblies` (or `UNFURL_STUDIO_PUBLISHED_ASSEMBLIES`) is a JSON array of `{tenantId,id,repository,uri,version}` approved release locators. Repository paths are host-only. GET `/studio/tenants/{tenant}/published-assemblies` verifies each tenant-approved release using Studio trust keys and returns id, URI, version, family and profile. An invalid configured release fails explicitly. POST `/studio/tenants/{tenant}/assemblies/{newAssembly}/fork-release` takes `{releaseId,displayName}`. Destination must not exist. Fabric re-verifies release bytes, validates/adopts all selected jars, rejects tenant coordinate/hash conflicts, and constructs a fresh draft with ADD_COMPONENT intents and no compile records. Source definition, needs, origin manifest hash and artifact pins persist with the session. Needs are resolved from persisted fork provenance after restart. Catalog and draft metadata commit together with rollback on persistence failure; content-addressed unreferenced jars are harmless on failed commits. GET the same fork-release route returns provenance for the assembly's current session. Runtime configurations and bindings are never imported. Unsupported artifacts fail before commit. Normal editing and compilation use the restored inventory; The original needs remain the constraint floor while newly selected providers join the inventory. Origin metadata is an internal revision-zero FORK_RELEASE log record, followed by normal revisioned ADD_COMPONENT records; projection ignores that provenance record. Forking is source reuse, not opaque nested-release composition.
+
+### Fork drift and effective pins
+
+Projection skips drifted released entries and reports `RELEASE_ARTIFACT_DRIFT` warnings alongside missing-entry warnings,
+so the remaining draft and inventory recovery actions stay available. Resolution and compile refuse with a structured
+`RELEASE_ARTIFACT_DRIFT` reason. Effective release pins are replayed from immutable FORK_RELEASE provenance, retiring
+an entry's pin on its first accepted REMOVE_COMPONENT or REPLACE_COMPONENT. Re-adding that entry is an explicit new
+selection and uses the current admitted bytes. The original origin pins remain unchanged for audit and snapshots.
+
+## CLI/Studio deployment sequence (D-SEQ)
+
+Follow `../../unfurl-deployment/docs/LLD-deployment-lifecycle.md`, D-SEQ. Studio exposes tenant-scoped runtime ZIP upload and hash-pinned environment input references plus typed per-service runtime settings. Compose packages read-only inputs inside the manifest tree, validates images/configuration and waits for startup. Apply and observed health remain separate. Existing signed identity enforcement and secret ports are unchanged. No CLI shell invocation or arbitrary executable adapter is accepted.
+
+## Kubernetes lifecycle D-K8S
+
+Follow the D-K8S contract in `../../unfurl-deployment/docs/LLD-deployment-lifecycle.md`: retained target/digest, source-pinned asynchronous actions, stable ownership and optimistic resource preconditions. UI offers validate, live inspect, stop, resume and owned-resource removal only when advertised. Kubernetes manifest/apply providers own concrete operations; Fabric and core remain protocol neutral.
+
+
+## Functional tests D-FT
+
+Follow `../../unfurl-deployment/docs/LLD-deployment-lifecycle.md`, D-FT. Studio offers a scoped
+HTTP-suite editor/import, explicit Run acknowledgment, cancellation and durable per-case results.
+Fabric pins suite/source identities and reuses worker authorization and deployment serialization.
+The worker resolves platform service aliases and credentials, observes deployment drift and runs
+bounded HTTP assertions behind the neutral FunctionalTestRunner port. No health-check substitution,
+raw response disclosure, arbitrary executable upload or automatic replay is allowed.
+
+## Deployment recovery and admission invariants
+Preparation exceptions before the durable execution-boundary marker are FAILED; exceptions after dispatch remain UNKNOWN. INSPECT provides observations, never silently clears uncertainty. An authorized operator can explicitly acknowledge an UNKNOWN operation through POST deployment-environments/{env}/deployments/{id}/reconcile with acknowledgeEffects=true and a nonblank bounded reason. Under the environment lock, reconcile first reads durable worker evidence; unresolved uncertainty is retained in observations while the operation becomes FAILED, permitting a consciously chosen new operation without automatic replay. The UI requires explicit acknowledgment and a reason.
+Preview emission never enables deploy-only runtime packaging or Kubernetes ownership preparation. Runtime-input references needed by renderers may be materialized for preview, but operator directories are not snapshotted. Release forks reuse admission preparation and catalog version recording inside the same rollback boundary. Environment save validates numeric rollout timeouts in 1..600. Scoped identity and Compose project derivation share one helper.
+
+Worker-wrapper action/workspace/provenance preparation refusals return typed failed results before network dispatch. They are FAILED even when the enclosing controller execution boundary has already been marked. Transport uncertainty after dispatch remains UNKNOWN.

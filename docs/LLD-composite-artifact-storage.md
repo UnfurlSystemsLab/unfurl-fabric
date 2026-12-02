@@ -41,3 +41,6 @@ The repository port provides `read` and `put` for immutable bundles of relative 
 ## Validation
 
 Run storage and CLI lifecycle tests, then the Fabric suite. Cover all families, multiple binding environments, reload/re-verification, wrong keys, artifact/source/index tampering, incomplete closure, invalid profile, foreign binding, inline secrets, immutable collisions, idempotent retries, and traversal/link rejection. No live broker, provider, or production deployment is needed for storage certification.
+
+## Verified release export for Studio forks
+AssemblyStorageService exposes a verified immutable payload view through the existing ArtifactRepository port. It verifies manifest signature, every payload hash and semantic closure before returning bytes and the manifest digest. Studio supplies a host-approved locator and never accepts a browser filesystem path. Runtime configurations are outside release-fork scope.

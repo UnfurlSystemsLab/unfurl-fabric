@@ -87,6 +87,28 @@ public final class AssemblyStorageService {
         return bundle.index();
     }
 
+    /** Verified payload view: defensive copies prevent callers from altering the verified release in memory. */
+    public record VerifiedRelease(AssemblyIndex index, String manifestHash, Map<String, byte[]> files) {
+        /** Freeze verified bytes at the application boundary. */
+        public VerifiedRelease {
+            Map<String, byte[]> copy = new TreeMap<>();
+            files.forEach((name, bytes) -> copy.put(name, bytes.clone()));
+            files = Collections.unmodifiableMap(copy);
+        }
+        /** Return independent payload bytes to each consumer. */
+        @Override public Map<String, byte[]> files() {
+            Map<String, byte[]> copy = new TreeMap<>();
+            files.forEach((name, bytes) -> copy.put(name, bytes.clone()));
+            return Collections.unmodifiableMap(copy);
+        }
+    }
+
+    /** Export authenticated source and realization bytes for a new draft, without changing the release. */
+    public VerifiedRelease readVerifiedRelease(String uri, String version) throws IOException {
+        Bundle bundle = verifiedRelease(uri, version);
+        return new VerifiedRelease(bundle.index(), bundle.manifestHash(), bundle.files());
+    }
+
     /** Save one deployment-owner-signed revision of a binding set after release and DCP tree verification. */
     public AssemblyIndex bind(ArtifactRepository deployments, String uri, String version, String tenant,
                               String environment, String revision, byte[] bindings, ContractSigner signer, SigningKeyRef key) throws IOException {
@@ -136,7 +158,8 @@ public final class AssemblyStorageService {
 
     /** Authenticate a strict canonical index before reading any of its payload paths, then enforce every byte hash. */
     private Bundle load(ArtifactRepository repository, String key) throws IOException {
-        SignedContract signed = AssemblyCodec.JSON.readValue(repository.read(key, INDEX), SignedContract.class);
+        byte[] manifestBytes = repository.read(key, INDEX);
+        SignedContract signed = AssemblyCodec.JSON.readValue(manifestBytes, SignedContract.class);
         require(new OfflineContractVerifier().verify(signed, keys).valid(), "manifest signature verification failed");
         AssemblyIndex index = AssemblyCodec.JSON.readValue(signed.canonicalBytes(), AssemblyIndex.class);
         require(index.formatVersion() == 1 && Arrays.equals(AssemblyCodec.bytes(index), signed.canonicalBytes()), "unsupported or noncanonical manifest");
@@ -147,7 +170,7 @@ public final class AssemblyStorageService {
             require(hash(bytes).equals(entry.getValue()), "artifact hash mismatch: " + entry.getKey());
             files.put(entry.getKey(), bytes);
         }
-        return new Bundle(index, files);
+        return new Bundle(index, files, hash(manifestBytes));
     }
 
     /** Commit a signed index; retries compare authenticated index bytes, allowing randomized signatures without replacing a release. */
@@ -356,5 +379,5 @@ public final class AssemblyStorageService {
     private static String hash(byte[] bytes) { return CatalogManifestCodec.sha256Hex(bytes); }
 
     /** Value Object: authenticated index plus byte-verified payloads scoped to one service operation. */
-    private record Bundle(AssemblyIndex index, Map<String, byte[]> files) { }
+    private record Bundle(AssemblyIndex index, Map<String, byte[]> files, String manifestHash) { }
 }

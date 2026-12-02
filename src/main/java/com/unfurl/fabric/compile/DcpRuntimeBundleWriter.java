@@ -78,9 +78,8 @@ public final class DcpRuntimeBundleWriter {
         try {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             try (ZipOutputStream zip = new ZipOutputStream(out, StandardCharsets.UTF_8)) {
-                for (CatalogEntry entry : entries) {
-                    Claim claim = entry.claimDescriptor().claim();
-                    entry(zip, "claims/" + slug(claim.identity().uri().toString()) + ".claim.json", claims.writeValueAsBytes(claim));
+                for (Map.Entry<String, Claim> claim : bundledClaims(entries).entrySet()) {
+                    entry(zip, claim.getKey(), claims.writeValueAsBytes(claim.getValue()));
                 }
                 for (Map.Entry<String, byte[]> artifact : artifacts.entrySet()) {
                     entry(zip, ARTIFACT_DIRECTORY + artifact.getKey(), artifact.getValue());
@@ -98,6 +97,23 @@ public final class DcpRuntimeBundleWriter {
         } catch (IOException ex) {
             throw new IllegalStateException("unable to write DCP runtime bundle", ex);
         }
+    }
+
+    /** Projector: deduplicates canonical claims and disambiguates URI-slug collisions without changing singleton names. */
+    private static Map<String, Claim> bundledClaims(List<CatalogEntry> entries) {
+        Map<String, Map<String, Claim>> groups = new TreeMap<>();
+        entries.stream().sorted(CatalogEntry.CANONICAL_ORDER).forEach(entry -> {
+            Claim claim = entry.claimDescriptor().claim();
+            groups.computeIfAbsent(slug(claim.identity().uri().toString()), ignored -> new TreeMap<>())
+                    .putIfAbsent(entry.claimDescriptor().claimHash(), claim);
+        });
+        Map<String, Claim> named = new TreeMap<>();
+        groups.forEach((uriSlug, claimsByHash) -> claimsByHash.forEach((hash, claim) -> {
+            // Slugs never contain a double hyphen, so this cannot alias another group's singleton filename.
+            String suffix = claimsByHash.size() == 1 ? "" : "--" + slug(hash);
+            named.put("claims/" + uriSlug + suffix + ".claim.json", claim);
+        }));
+        return named;
     }
 
     /**

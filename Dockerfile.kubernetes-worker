@@ -1,0 +1,10 @@
+# Kubernetes execution zone: a fixed kubectl client and Fabric worker, without a Docker socket/client.
+ARG KUBECTL_IMAGE=registry.k8s.io/kubectl:v1.32.2
+FROM ${KUBECTL_IMAGE} AS kubectl
+FROM unfurl-fabric-studio:local
+USER root
+COPY --from=kubectl /bin/kubectl /usr/local/bin/kubectl
+RUN mkdir -p /opt/unfurl/worker/credentials && chown -R unfurl:unfurl /opt/unfurl/worker
+USER unfurl
+EXPOSE 7881
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -Djdk.httpclient.disableRetryConnect=true -Djdk.httpclient.enableAllMethodRetry=false -cp /app/unfurl-fabric-studio-server.jar com.unfurl.fabric.deploy.DeploymentWorkerMain"]

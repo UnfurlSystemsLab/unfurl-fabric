@@ -27,7 +27,7 @@ public final class CatalogDriftChecker {
     /**
      * Compare a compiled contract's selected artifacts against the current catalog.
      *
-     * <p>Builds a coordinates→entry index of the catalog, then for each selection reports either a
+     * <p>Builds a coordinates-to-entries index of the catalog, then for each selection reports either a
      * SHA mismatch ({@code DriftEntry}) or absence from the catalog ({@code MissingEntry}). Each companion pinned by a
      * hosted child contract is checked the same way against the catalog's companion index. A null
      * catalog is treated as "no information" and reported as clean (callers skip the check when no
@@ -48,9 +48,9 @@ public final class CatalogDriftChecker {
             return CatalogDriftReport.noDrift();
         }
 
-        Map<String, CatalogEntry> byCoords = new HashMap<>();
+        Map<String, List<CatalogEntry>> byCoords = new HashMap<>();
         for (CatalogEntry e : catalog.entries()) {
-            byCoords.put(e.artifact().coordinates(), e);
+            byCoords.computeIfAbsent(e.artifact().coordinates(), ignored -> new ArrayList<>()).add(e);
         }
 
         List<CatalogDriftReport.DriftEntry> drifts = new ArrayList<>();
@@ -59,13 +59,14 @@ public final class CatalogDriftChecker {
         for (SelectionRecord selection : contract.selections()) {
             String coords = selection.artifact().coordinates();
             String contractedSha = selection.artifact().sha256();
-            CatalogEntry entry = byCoords.get(coords);
-            if (entry == null) {
+            List<CatalogEntry> entries = byCoords.get(coords);
+            if (entries == null) {
                 missing.add(new CatalogDriftReport.MissingEntry(coords, contractedSha));
                 continue;
             }
-            String catalogSha = entry.artifact().sha256();
-            if (!contractedSha.equals(catalogSha)) {
+            // Rebuilt snapshots can coexist: the exact pin's presence is authoritative, not catalog iteration order.
+            if (entries.stream().noneMatch(entry -> contractedSha.equals(entry.artifact().sha256()))) {
+                String catalogSha = entries.stream().map(entry -> entry.artifact().sha256()).sorted().findFirst().orElseThrow();
                 drifts.add(new CatalogDriftReport.DriftEntry(coords, contractedSha, catalogSha));
             }
         }

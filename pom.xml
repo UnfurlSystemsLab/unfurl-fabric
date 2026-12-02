@@ -117,7 +117,6 @@
                 <groupId>com.unfurl.deploy</groupId>
                 <artifactId>emitter-k8s</artifactId>
                 <version>${deploy-emitter.version}</version>
-                <scope>runtime</scope>
             </dependency>
             <dependency>
                 <groupId>com.unfurl.deploy</groupId>
@@ -195,6 +194,11 @@
 
     <dependencies>
         <dependency>
+            <groupId>com.unfurl.deployment</groupId>
+            <artifactId>deployment-spi</artifactId>
+            <version>${deployment.version}</version>
+        </dependency>
+        <dependency>
             <groupId>com.unfurl.dcp</groupId>
             <artifactId>unfurl-dcp</artifactId>
         </dependency>
@@ -251,7 +255,6 @@
         <dependency>
             <groupId>com.unfurl.deploy</groupId>
             <artifactId>emitter-k8s</artifactId>
-            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>com.unfurl.deploy</groupId>
@@ -329,6 +332,10 @@
                 <version>3.3.1</version>
                 <configuration>
                     <useModulePath>false</useModulePath>
+                    <systemPropertyVariables>
+                        <jdk.httpclient.disableRetryConnect>true</jdk.httpclient.disableRetryConnect>
+                        <jdk.httpclient.enableAllMethodRetry>false</jdk.httpclient.enableAllMethodRetry>
+                    </systemPropertyVariables>
                     <includes>
                         <include>**/*Test.java</include>
                         <include>**/*IT.java</include>

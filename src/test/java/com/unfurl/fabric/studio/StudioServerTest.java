@@ -34,6 +34,168 @@ import java.util.zip.ZipInputStream;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class StudioServerTest {
+    /** Runtime input writes use the infrastructure operator boundary and return only immutable content references. */
+    @Test void runtimeInputUploadIsScopedAndValidated(@TempDir Path root) throws Exception {
+        var service = new StudioCatalogService(new StudioStateStore(root.resolve("state.json")), null);
+        var bytes = new ByteArrayOutputStream();
+        try (var zip = new java.util.zip.ZipOutputStream(bytes)) {
+            zip.putNextEntry(new java.util.zip.ZipEntry("config/application.yaml")); zip.write("mode: test".getBytes()); zip.closeEntry();
+        }
+        String body = "{\"archiveBase64\":\"" + Base64.getEncoder().encodeToString(bytes.toByteArray()) + "\"}";
+        try (var server = started(service)) {
+            var response = post(server, "/studio/tenants/tenant-a/deployment-runtime-inputs", body);
+            assertThat(response.statusCode()).isEqualTo(201);
+            assertThat(StudioJson.mapper().readTree(response.body()).path("reference").asText()).matches("sha256:[a-f0-9]{64}");
+            assertThat(response.body()).doesNotContain("mode: test", "application.yaml");
+            assertThat(post(server, "/studio/tenants/tenant-a/deployment-runtime-inputs", "{\"archiveBase64\":\"bm90IGEgemlw\"}").statusCode()).isEqualTo(400);
+        }
+        String beforeHeader = System.getProperty("unfurl.studio.requireTenantHeader");
+        String beforeOperators = System.getProperty("unfurl.studio.deployment.operators");
+        try {
+            System.setProperty("unfurl.studio.requireTenantHeader", "true"); System.setProperty("unfurl.studio.deployment.operators", "operator");
+            try (var server = started(service)) {
+                for (String user : List.of("viewer", "operator")) {
+                    var response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(uri(server, "/studio/tenants/tenant-a/deployment-runtime-inputs"))
+                            .header("X-Unfurl-Tenant", "tenant-a").header("X-Unfurl-User", user).header("X-Unfurl-Tenant-Memberships", "tenant-a")
+                            .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+                    assertThat(response.statusCode()).isEqualTo(user.equals("operator") ? 201 : 403);
+                }
+            }
+        } finally {
+            if (beforeHeader == null) System.clearProperty("unfurl.studio.requireTenantHeader"); else System.setProperty("unfurl.studio.requireTenantHeader", beforeHeader);
+            if (beforeOperators == null) System.clearProperty("unfurl.studio.deployment.operators"); else System.setProperty("unfurl.studio.deployment.operators", beforeOperators);
+        }
+    }
+
+    /** Recovery requires membership and platform operator permission before any journal lookup or mutation. */
+    @Test void authorizesUncertainOperationRecovery(@TempDir Path dir) throws Exception {
+        String header = System.getProperty("unfurl.studio.requireTenantHeader"), operators = System.getProperty("unfurl.studio.deployment.operators");
+        try {
+            System.setProperty("unfurl.studio.requireTenantHeader", "true");
+            System.setProperty("unfurl.studio.deployment.operators", "operator");
+            var service = new StudioCatalogService(new StudioStateStore(dir.resolve("state.json")), null);
+            try (var server = started(service)) {
+                for (String user : List.of("viewer", "operator")) {
+                    var response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(uri(server,
+                            "/studio/tenants/tenant-a/deployment-environments/dev/deployments/00000000-0000-0000-0000-000000000000/reconcile"))
+                            .header("X-Unfurl-Tenant", "tenant-a").header("X-Unfurl-User", user).header("X-Unfurl-Tenant-Memberships", "tenant-a")
+                            .POST(HttpRequest.BodyPublishers.ofString("{\"acknowledgeEffects\":true,\"reason\":\"inspected\"}")).build(), HttpResponse.BodyHandlers.ofString());
+                    assertThat(response.statusCode()).isEqualTo(user.equals("operator") ? 400 : 403);
+                }
+            }
+        } finally {
+            if (header == null) System.clearProperty("unfurl.studio.requireTenantHeader"); else System.setProperty("unfurl.studio.requireTenantHeader", header);
+            if (operators == null) System.clearProperty("unfurl.studio.deployment.operators"); else System.setProperty("unfurl.studio.deployment.operators", operators);
+        }
+    }
+
+    /** Optional identity paths share the same secret routes: authenticated tenants must have membership before any write. */
+    @Test void deploymentSecretSetupRequiresTenantMembershipWhenEnforced(@TempDir Path dir) throws Exception {
+        String previous = System.getProperty("unfurl.studio.requireTenantHeader");
+        try {
+            System.setProperty("unfurl.studio.requireTenantHeader", "true");
+            var service = new StudioCatalogService(new StudioStateStore(dir.resolve("state.json")), null);
+            service.saveDeploymentEnvironment("tenant-a", "local", StudioJson.mapper().readValue(
+                    "{\"expectedRevision\":0,\"target\":{\"kind\":\"local-compose\",\"environment\":\"dev\"},\"bindings\":{}}", StudioDeploymentEnvironmentRequest.class));
+            try (StudioServer server = started(service)) {
+                String path = "/studio/tenants/tenant-a/deployment-environments/local/secrets/CREDENTIAL_KEY";
+                assertThat(put(server, path, "{\"expectedRevision\":\"\",\"value\":\"test-only\"}").statusCode()).isEqualTo(403);
+                for (String membership : List.of("tenant-b", "tenant-a")) {
+                    var response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(uri(server, path))
+                            .header("Content-Type", "application/json").header("X-Unfurl-Tenant", "tenant-a")
+                            .header("X-Unfurl-User", "operator").header("X-Unfurl-Tenant-Memberships", membership)
+                            .PUT(HttpRequest.BodyPublishers.ofString("{\"expectedRevision\":\"\",\"value\":\"test-only\"}")).build(), HttpResponse.BodyHandlers.ofString());
+                    assertThat(response.statusCode()).isEqualTo(membership.equals("tenant-a") ? 200 : 403);
+                    assertThat(response.body()).doesNotContain("test-only");
+                }
+            }
+        } finally {
+            if (previous == null) System.clearProperty("unfurl.studio.requireTenantHeader"); else System.setProperty("unfurl.studio.requireTenantHeader", previous);
+        }
+    }
+    /** HTTP secret provisioning is write-only, revision-checked, environment-scoped, and excluded from Studio snapshots. */
+    @Test void provisionsDeploymentSecretsWithoutReturningValues(@TempDir Path dir) throws Exception {
+        var service = new StudioCatalogService(new StudioStateStore(dir.resolve("state.json")), null);
+        try (StudioServer server = started(service)) {
+            String environment = "/studio/tenants/tenant-a/deployment-environments/local";
+            var created = put(server, environment, "{\"expectedRevision\":0,\"target\":{\"kind\":\"local-compose\",\"environment\":\"dev\"},\"bindings\":{}}");
+            assertThat(created.statusCode()).as(created.body()).isEqualTo(200);
+            String secrets = environment + "/secrets";
+            assertThat(get(server, secrets).body()).contains("\"configuredNames\":[]");
+            var saved = put(server, secrets + "/CREDENTIAL_KEY", "{\"expectedRevision\":\"\",\"value\":\"test-only-confidential-key\"}");
+            assertThat(saved.statusCode()).as(saved.body()).isEqualTo(200);
+            assertThat(saved.headers().firstValue("Cache-Control")).contains("no-store");
+            assertThat(saved.body()).contains("CREDENTIAL_KEY").doesNotContain("test-only-confidential-key");
+            assertThat(get(server, secrets).body()).doesNotContain("test-only-confidential-key");
+            assertThat(get(server, secrets + "/CREDENTIAL_KEY").statusCode()).isEqualTo(405);
+            assertThat(put(server, secrets + "/CREDENTIAL_KEY", "{\"expectedRevision\":\"\",\"value\":\"replacement\"}").statusCode()).isEqualTo(409);
+            assertThat(get(server, "/studio/tenants/tenant-b/deployment-environments/local/secrets").statusCode()).isEqualTo(404);
+            assertThat(Files.readString(dir.resolve("state.json"))).doesNotContain("test-only-confidential-key", "CREDENTIAL_KEY");
+            String revision = StudioJson.mapper().readTree(saved.body()).path("revision").asText();
+            var deleted = HttpClient.newHttpClient().send(HttpRequest.newBuilder(uri(server, secrets + "/CREDENTIAL_KEY?expectedRevision=" + revision))
+                    .DELETE().build(), HttpResponse.BodyHandlers.ofString());
+            assertThat(deleted.statusCode()).isEqualTo(200);
+            assertThat(deleted.body()).contains("\"configuredNames\":[]");
+        }
+    }
+    /** Storage failures must complete a JSON error response rather than silently dropping a signed-compile client connection. */
+    @Test void returnsJsonWhenStorageFails(@TempDir Path dir) throws Exception {
+        StudioStateStore store = new StudioStateStore(dir.resolve("state.json"));
+        StudioCatalogService service = new StudioCatalogService(store, null);
+        Files.createDirectory(store.path());
+        try (StudioServer server = started(service)) {
+            var response = post(server, "/studio/tenants/tenant-a/assemblies", "{\"assemblyId\":\"example\",\"targetApplicationName\":\"Example\"}");
+            assertThat(response.statusCode()).isEqualTo(500);
+            assertThat(response.body()).contains("STUDIO_STORAGE_FAILED").doesNotContain(dir.toString());
+        }
+    }
+    /** Authorization regression: a gateway-protected tenant cannot provision another tenant's signing identity. */
+    @Test void signingSetupUsesTenantAuthorization(@TempDir Path dir) throws Exception {
+        String previous = System.getProperty("unfurl.studio.requireTenantHeader");
+        try {
+            System.setProperty("unfurl.studio.requireTenantHeader", "true");
+            StudioCatalogService service = new StudioCatalogService(new StudioStateStore(dir.resolve("state.json")), null);
+            try (StudioServer server = started(service)) {
+                String route = "/studio/tenants/tenant-a/signing-key";
+                assertThat(post(server, route, "{}").statusCode()).isEqualTo(403);
+                var response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(uri(server, route))
+                        .header("Content-Type", "application/json").header("X-Unfurl-Tenant", "tenant-a")
+                        .header("X-Unfurl-User", "operator").header("X-Unfurl-Tenant-Memberships", "tenant-b")
+                        .POST(HttpRequest.BodyPublishers.ofString("{}")).build(), HttpResponse.BodyHandlers.ofString());
+                assertThat(response.statusCode()).isEqualTo(403);
+                assertThat(service.signingKey("tenant-a").configured()).isFalse();
+                response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(uri(server, route))
+                        .header("Content-Type", "application/json").header("X-Unfurl-Tenant", "tenant-a")
+                        .header("X-Unfurl-User", "operator").header("X-Unfurl-Tenant-Memberships", "tenant-a")
+                        .POST(HttpRequest.BodyPublishers.ofString("{}")).build(), HttpResponse.BodyHandlers.ofString());
+                assertThat(response.statusCode()).isEqualTo(200);
+            }
+        } finally {
+            if (previous == null) System.clearProperty("unfurl.studio.requireTenantHeader");
+            else System.setProperty("unfurl.studio.requireTenantHeader", previous);
+        }
+    }
+    /** HTTP Adapter regression: key status/generation/approval never returns private bytes, and tenants remain isolated. */
+    @Test void provisionsSigningIdentityThroughTenantRoutes(@TempDir Path dir) throws Exception {
+        StudioCatalogService service = new StudioCatalogService(new StudioStateStore(dir.resolve("state.json")), null);
+        try (StudioServer server = started(service)) {
+            String route = "/studio/tenants/tenant-a/signing-key";
+            assertThat(get(server, route).body()).contains("\"configured\":false");
+            var generated = post(server, route, "{}");
+            assertThat(generated.statusCode()).isEqualTo(200);
+            assertThat(generated.headers().firstValue("Cache-Control")).contains("no-store");
+            assertThat(generated.body()).doesNotContain("PRIVATE", "identity.key", dir.toString());
+            JsonNode identity = StudioJson.mapper().readTree(generated.body());
+            String fingerprint = identity.path("fingerprint").asText();
+            assertThat(fingerprint).matches("sha256:[0-9a-f]{64}");
+            assertThat(identity.path("trusted").asBoolean()).isFalse();
+            assertThat(post(server, route, "{}").body()).isEqualTo(generated.body());
+            assertThat(get(server, "/studio/tenants/tenant-b/signing-key").body()).contains("\"configured\":false");
+            assertThat(post(server, route + "/trust", "{\"fingerprint\":\"wrong\"}").statusCode()).isEqualTo(400);
+            assertThat(post(server, route + "/trust", "{\"fingerprint\":\"" + fingerprint + "\"}").body()).contains("\"trusted\":true");
+            assertThat(post(server, route + "/trust", "null").statusCode()).isEqualTo(400);
+        }
+    }
 
     @Test
     void servesHealthAndResolveDeployment(@TempDir Path dir) throws Exception {
@@ -542,6 +704,12 @@ class StudioServerTest {
             assertThat(mapper.readTree(invalid.body()).path("problems").findValuesAsText("path"))
                     .contains("name", "target.kind", "bindings.timeoutMs");
             assertThat(get(server, environments + "/staging").statusCode()).isEqualTo(404);
+            assertThat(get(server, environments + "/local/deployments").body()).contains("DEPLOYMENT_STORAGE_REQUIRED");
+            JsonNode capabilities = mapper.readTree(get(server, environments + "/local/capabilities").body());
+            assertThat(capabilities.path("descriptor").path("kind").asText()).isEqualTo("local-compose");
+            assertThat(capabilities.path("descriptor").path("actions").toString()).contains("APPLY");
+            assertThat(post(server, session + "/deployments", "{\"environment\":\"local\",\"operationId\":\""
+                    + java.util.UUID.randomUUID() + "\",\"contractHash\":\"stale\",\"environmentHash\":\"stale\"}").statusCode()).isEqualTo(400);
             String emitPlan = session + "/emit-plan?environment=";
             JsonNode unknownEnvironment = mapper.readTree(get(server, emitPlan + "staging").body());
             assertThat(unknownEnvironment.path("absentReason").path("code").asText()).isEqualTo("ENVIRONMENT_UNKNOWN");
