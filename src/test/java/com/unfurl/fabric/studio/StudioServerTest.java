@@ -67,6 +67,28 @@ class StudioServerTest {
         }
     }
 
+    /** Recovery requires membership and platform operator permission before any journal lookup or mutation. */
+    @Test void authorizesUncertainOperationRecovery(@TempDir Path dir) throws Exception {
+        String header = System.getProperty("unfurl.studio.requireTenantHeader"), operators = System.getProperty("unfurl.studio.deployment.operators");
+        try {
+            System.setProperty("unfurl.studio.requireTenantHeader", "true");
+            System.setProperty("unfurl.studio.deployment.operators", "operator");
+            var service = new StudioCatalogService(new StudioStateStore(dir.resolve("state.json")), null);
+            try (var server = started(service)) {
+                for (String user : List.of("viewer", "operator")) {
+                    var response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(uri(server,
+                            "/studio/tenants/tenant-a/deployment-environments/dev/deployments/00000000-0000-0000-0000-000000000000/reconcile"))
+                            .header("X-Unfurl-Tenant", "tenant-a").header("X-Unfurl-User", user).header("X-Unfurl-Tenant-Memberships", "tenant-a")
+                            .POST(HttpRequest.BodyPublishers.ofString("{\"acknowledgeEffects\":true,\"reason\":\"inspected\"}")).build(), HttpResponse.BodyHandlers.ofString());
+                    assertThat(response.statusCode()).isEqualTo(user.equals("operator") ? 400 : 403);
+                }
+            }
+        } finally {
+            if (header == null) System.clearProperty("unfurl.studio.requireTenantHeader"); else System.setProperty("unfurl.studio.requireTenantHeader", header);
+            if (operators == null) System.clearProperty("unfurl.studio.deployment.operators"); else System.setProperty("unfurl.studio.deployment.operators", operators);
+        }
+    }
+
     /** Optional identity paths share the same secret routes: authenticated tenants must have membership before any write. */
     @Test void deploymentSecretSetupRequiresTenantMembershipWhenEnforced(@TempDir Path dir) throws Exception {
         String previous = System.getProperty("unfurl.studio.requireTenantHeader");

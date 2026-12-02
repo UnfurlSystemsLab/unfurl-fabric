@@ -41,7 +41,7 @@ class StudioDeploymentOperationsTest {
     @Test void reconcilesDurableWorkerResult(@TempDir Path root) throws Exception {
         var operations = new StudioDeploymentOperations(new StudioStateStore(root.resolve("state.json")));
         String id = UUID.randomUUID().toString();
-        operations.submit("tenant-a", "dev", id, "contract", "env", work -> { throw new IllegalStateException("lost response"); });
+        operations.submit("tenant-a", "dev", id, "contract", "env", work -> { try { StudioPrivateFiles.write(work.resolve("execution-started"), new byte[0], false); } catch (Exception failed) { throw new RuntimeException(failed); } throw new IllegalStateException("lost response"); });
         awaitTerminal(operations);
         assertThat(operations.list("tenant-a", "dev").getFirst().status()).isEqualTo("UNKNOWN");
         Path work = com.unfurl.fabric.deploy.DeploymentWorkspace.operation(root, "tenant-a", "dev", id);
@@ -82,12 +82,41 @@ class StudioDeploymentOperationsTest {
     /** An exception after possible external effects is unknown, not a false assertion of rollback or failure without effects. */
     @Test void reportsUncertainEffectsAndRefusesEphemeralStorage(@TempDir Path directory) throws Exception {
         var operations = new StudioDeploymentOperations(new StudioStateStore(directory.resolve("state.json")));
-        operations.submit("tenant-a", "dev", UUID.randomUUID().toString(), "contract", "env", work -> { throw new IllegalStateException("private details"); });
+        operations.submit("tenant-a", "dev", UUID.randomUUID().toString(), "contract", "env", work -> { try { StudioPrivateFiles.write(work.resolve("execution-started"), new byte[0], false); } catch (Exception failed) { throw new RuntimeException(failed); } throw new IllegalStateException("private details"); });
         awaitTerminal(operations);
         assertThat(operations.list("tenant-a", "dev").getFirst().status()).isEqualTo("UNKNOWN");
         assertThat(operations.list("tenant-a", "dev").getFirst().message()).doesNotContain("private details");
         assertThatThrownBy(() -> new StudioDeploymentOperations(null).list("tenant-a", "dev"))
                 .hasMessageContaining("STORAGE_REQUIRED");
+    }
+
+    /** Pre-dispatch refusals are terminal failures; uncertain effects require explicit, durable operator acknowledgment. */
+    @Test void refusesBeforeEffectsAndReleasesAcknowledgedUncertainty(@TempDir Path root) throws Exception {
+        var store = new StudioStateStore(root.resolve("state.json"));
+        var operations = new StudioDeploymentOperations(store);
+        operations.submit("tenant-a", "dev", UUID.randomUUID().toString(), "contract", "env", work -> { throw new IllegalArgumentException("bad option"); });
+        awaitTerminal(operations);
+        assertThat(operations.list("tenant-a", "dev").getFirst().status()).isEqualTo("FAILED");
+        String uncertain = UUID.randomUUID().toString();
+        operations.submit("tenant-a", "dev", uncertain, "contract", "env", work -> {
+            try { StudioPrivateFiles.write(work.resolve("execution-started"), new byte[0], false); }
+            catch (Exception failed) { throw new RuntimeException(failed); }
+            throw new IllegalStateException("connection lost");
+        });
+        awaitTerminal(operations);
+        assertThatThrownBy(() -> operations.submit("tenant-a", "dev", UUID.randomUUID().toString(), "contract", "env", work -> null)).hasMessageContaining("RECONCILIATION_REQUIRED");
+        assertThatThrownBy(() -> operations.reconcile("tenant-a", "dev", uncertain, false, "inspected")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> operations.reconcile("tenant-b", "dev", uncertain, true, "inspected")).isInstanceOf(IllegalArgumentException.class);
+        Path scope = com.unfurl.fabric.deploy.DeploymentWorkspace.operation(root, "tenant-a", "dev", uncertain).getParent();
+        try (var channel = java.nio.channels.FileChannel.open(scope.resolve("worker-environment.lock"), java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
+             var held = channel.lock()) {
+            assertThatThrownBy(() -> operations.reconcile("tenant-a", "dev", uncertain, true, "inspected")).hasMessageContaining("DEPLOYMENT_BUSY");
+        }
+        var resolved = operations.reconcile("tenant-a", "dev", uncertain, true, "Inspected the target; accept remaining uncertainty");
+        assertThat(resolved.status()).isEqualTo("FAILED");
+        assertThat(new StudioDeploymentOperations(store).list("tenant-a", "dev")).anySatisfy(item -> assertThat(item.observations()).containsEntry("reconciliation", "operator-acknowledged-unknown"));
+        operations.submit("tenant-a", "dev", UUID.randomUUID().toString(), "contract", "env", work -> null);
+        awaitTerminal(operations);
     }
 
     /** Functional workload identity survives restarts and cancellation yields a terminal state without implying undo. */

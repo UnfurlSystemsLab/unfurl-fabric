@@ -1103,7 +1103,10 @@ class StudioCatalogServiceTest {
 
             assertThat(service.emitPlan("tenant-a", "assembly-flow", sessionId, "local", policy).absentReason().code())
                     .isEqualTo("ENVIRONMENT_UNKNOWN");
-            service.saveDeploymentEnvironment("tenant-a", "local", localEnvironment(dir, 0, null, null));
+            var partial = localEnvironment(dir, 0, null, null);
+            var options = new java.util.HashMap<>(partial.target().options()); options.remove("runtimeSettings");
+            service.saveDeploymentEnvironment("tenant-a", "local", new StudioDeploymentEnvironmentRequest(0,
+                    new StudioDeploymentEnvironment.Target("local-compose", "local", null, null, options, List.of()), partial.bindings()));
             assertThat(service.emitPlan("tenant-a", "assembly-flow", sessionId, "local", policy).absentReason().code())
                     .isEqualTo("COMPILE_REQUIRED");
             compile(service, created.session());
@@ -1119,6 +1122,7 @@ class StudioCatalogServiceTest {
             StudioEmitPlanPreview plan = service.emitPlan("tenant-a", "assembly-flow", sessionId, "local", policy);
             assertThat(plan.available()).as(String.valueOf(plan.absentReason())).isTrue();
             assertThat(plan.targetKind()).isEqualTo("local-compose");
+            assertThat(plan.artifacts()).noneMatch(artifact -> artifact.path().startsWith("runtime-inputs"));
             assertThat(plan.provenance().contractHash()).isEqualTo(signed.contractHash());
             assertThat(plan.environmentRevision()).isEqualTo(1L);
             assertThat(plan.artifacts()).isNotEmpty().allSatisfy(artifact -> assertThat(artifact.sha256()).hasSize(64));
@@ -1276,6 +1280,19 @@ class StudioCatalogServiceTest {
         StudioCatalogService restarted = new StudioCatalogService(store, null);
         assertThat(restarted.deploymentEnvironments("tenant-a")).containsExactly(saved);
         assertThat(restarted.deploymentEnvironments("tenant-b")).isEmpty();
+    }
+
+    /** Bad lifecycle timeout strings are rejected while saving, before any asynchronous execution can be accepted. */
+    @Test void refusesInvalidRolloutTimeoutAtSave(@TempDir Path dir) throws Exception {
+        var service = new StudioCatalogService(new StudioStateStore(dir.resolve("state.json")), null);
+        var valid = localEnvironment(dir, 0, null, null);
+        for (String timeout : List.of("abc", "0", "601", "2147483648")) {
+            var options = new java.util.HashMap<>(valid.target().options()); options.put("rolloutTimeoutSeconds", timeout);
+            var request = new StudioDeploymentEnvironmentRequest(0,
+                    new StudioDeploymentEnvironment.Target("local-compose", "local", null, null, options, List.of()), valid.bindings());
+            assertThatThrownBy(() -> service.saveDeploymentEnvironment("tenant-a", "local", request)).isInstanceOf(StudioDeploymentEnvironments.Invalid.class);
+        }
+        assertThat(service.deploymentEnvironments("tenant-a")).isEmpty();
     }
 
     /** A local-compose environment for the flow/foundry fixtures, at the expected revision. */

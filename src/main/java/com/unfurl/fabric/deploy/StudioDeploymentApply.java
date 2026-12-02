@@ -19,7 +19,7 @@ public final class StudioDeploymentApply {
         Function<DeploymentTarget, ApplyResult> execute = actual -> execute(adapter, operationId, DeploymentAdapter.Action.APPLY, directory, actual);
         if ("local-compose".equals(target.kind())) {
             var options = new HashMap<>(target.options());
-            options.put("composeProject", "studio-" + UUID.nameUUIDFromBytes((tenant + "\u0000" + environment).getBytes(StandardCharsets.UTF_8)));
+            options.put("composeProject", DeploymentIdentity.composeProject(tenant, environment));
             var scoped = new DeploymentTarget(target.kind(), target.environment(), target.region(), target.endpoint(), options, target.credentialRefs());
             return new StudioSecretApply().apply(directory, scoped, tenant, environment, secrets, false, directory.getParent(), execute);
         }
@@ -31,12 +31,11 @@ public final class StudioDeploymentApply {
     /** Port Adapter: raw backend exception text and process output never become Studio HTTP response fields. */
     public static ApplyResult execute(DeploymentAdapter adapter, String id, DeploymentAdapter.Action action, Path directory, DeploymentTarget target) {
         try {
+            com.unfurl.fabric.studio.StudioPrivateFiles.write(directory.getParent().resolve("execution-started"), new byte[0], false);
             var result = adapter.execute(new DeploymentAdapter.Command(id, action, target, directory));
             com.unfurl.fabric.studio.StudioPrivateFiles.write(directory.getParent().resolve("deployment-observation.json"),
                     com.unfurl.fabric.studio.StudioJson.mapper().writeValueAsBytes(result.resources()), true);
             if (result.successful()) {
-                com.unfurl.fabric.studio.StudioPrivateFiles.write(directory.getParent().resolve("deployment-observation.json"),
-                        com.unfurl.fabric.studio.StudioJson.mapper().writeValueAsBytes(result.resources()), true);
                 return new ApplyResult.Ok(result.resources().entrySet().stream()
                         .map(entry -> new ApplyResult.ResourceStatus(entry.getKey(), entry.getValue())).toList(), false);
             }

@@ -218,6 +218,14 @@ public final class StudioDeploymentEnvironments {
                 problems.add(new Problem("target.options." + key, "must bind one operator input to an immutable sha256 reference; generated inputs and conflicting paths are refused"));
         });
 
+        if (target != null && target.options().containsKey("rolloutTimeoutSeconds")) {
+            try {
+                int timeout = Integer.parseInt(target.options().get("rolloutTimeoutSeconds"));
+                if (timeout < 1 || timeout > 600) throw new NumberFormatException();
+            } catch (NumberFormatException invalid) {
+                problems.add(new Problem("target.options.rolloutTimeoutSeconds", "must be an integer in 1..600"));
+            }
+        }
         if (name == null || !NAME.matcher(name).matches()) {
             problems.add(new Problem("name", "'" + name + "' must match " + NAME.pattern()));
         }

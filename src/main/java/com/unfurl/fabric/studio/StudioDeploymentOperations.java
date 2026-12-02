@@ -109,9 +109,9 @@ final class StudioDeploymentOperations {
                     completed.environmentHash(), completed.status(), completed.message(), completed.updatedAt(), observations, completed.action(), completed.sourceDeploymentId(), completed.workloadSha256()));
         } catch (Exception failure) {
             try {
-                boolean readOnly = Set.of("INSPECT", "VALIDATE").contains(accepted.action());
+                boolean readOnly = Set.of("INSPECT", "VALIDATE").contains(accepted.action()) || !Files.exists(work.resolve("execution-started"));
                 write(journal, update(accepted, readOnly ? "FAILED" : "UNKNOWN", readOnly
-                        ? "Observation failed; no target mutations were attempted" : "Execution interrupted or failed; inspect target resources before retrying"));
+                        ? "Preparation or observation failed; no target mutations were attempted" : "Execution interrupted or failed; inspect target resources before retrying"));
             }
             catch (Exception storageFailure) { System.err.println("Deployment journal update failed"); }
         } finally { active.remove(journal.toString()); close(lock, channel); }
@@ -167,6 +167,39 @@ final class StudioDeploymentOperations {
                     operation.environmentHash(), "CANCELLED".equals(result.resources().get("outcome")) ? "CANCELLED" : result.successful() ? "SUCCEEDED" : "FAILED",
                     "Reconciled durable worker result; see separate startup observations", Instant.now(), result.resources(), operation.action(), operation.sourceDeploymentId(), operation.workloadSha256());
         } catch (java.io.IOException absentOrInvalid) { return operation; }
+    }
+
+    /** Recovery command: an authorized operator records an explicit uncertainty acknowledgment, never a replay or undo. */
+    synchronized DeploymentOperation reconcile(String tenant, String environment, String id, boolean acknowledgeEffects, String reason) {
+        if (!acknowledgeEffects || reason == null || reason.isBlank() || reason.length() > 1000)
+            throw new IllegalArgumentException("Explicit effects acknowledgment and a reason of 1..1000 characters are required");
+        Path directory = scope(tenant, environment), journal = directory.resolve(UUID.fromString(id) + ".json");
+        if (!Files.isRegularFile(journal)) throw new IllegalArgumentException("Unknown operation");
+        try (var channel = FileChannel.open(directory.resolve("environment.lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+            FileLock lock;
+            try { lock = channel.tryLock(); } catch (java.nio.channels.OverlappingFileLockException busy) { lock = null; }
+            if (lock == null) throw new IllegalArgumentException("DEPLOYMENT_BUSY: execution still owns this environment");
+            try (FileLock held = lock;
+                 var workerChannel = FileChannel.open(directory.resolve("worker-environment.lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+                FileLock workerLock;
+                try { workerLock = workerChannel.tryLock(); } catch (java.nio.channels.OverlappingFileLockException busy) { workerLock = null; }
+                if (workerLock == null) throw new IllegalArgumentException("DEPLOYMENT_BUSY: worker execution still owns this environment");
+                try (FileLock workerHeld = workerLock) {
+                var latest = read(journal);
+                if (!latest.status().equals("UNKNOWN")) return latest;
+                var recovered = reconcileWorker(directory, latest);
+                if (!recovered.status().equals("UNKNOWN")) { write(journal, recovered); return recovered; }
+                // The old result remains explicitly uncertain; FAILED terminates ownership, not external resources.
+                var observations = new TreeMap<>(latest.observations());
+                observations.put("reconciliation", "operator-acknowledged-unknown");
+                observations.put("reconciliation.reason", reason.trim());
+                var resolved = new DeploymentOperation(latest.id(), latest.tenant(), latest.environment(), latest.contractHash(),
+                        latest.environmentHash(), "FAILED", "Operator acknowledged uncertain effects; no replay or rollback was performed",
+                        Instant.now(), observations, latest.action(), latest.sourceDeploymentId(), latest.workloadSha256());
+                write(journal, resolved); return resolved;
+                }
+            }
+        } catch (java.io.IOException failed) { throw new IllegalStateException("Reconciliation could not be persisted"); }
     }
 
     /** Cooperative cancellation marker is visible to the shared-workspace worker; no request or external effect is undone. */

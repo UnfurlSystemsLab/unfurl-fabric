@@ -122,6 +122,17 @@ public final class StudioTenantHandler {
                 }
                 write(exchange, 405, Map.of("error", "Unsupported functional test route or method")); return;
             }
+            if (secretRoute.length == 5 && "deployment-environments".equals(secretRoute[0])
+                    && "deployments".equals(secretRoute[2]) && "reconcile".equals(secretRoute[4])) {
+                exchange.getResponseHeaders().set("Cache-Control", "no-store");
+                if (!"POST".equals(exchange.getRequestMethod())) { write(exchange, 405, Map.of("error", "POST required")); return; }
+                var allowed = deploymentAccess(exchange, route.tenantId());
+                if (!allowed.allowed()) { write(exchange, 403, Map.of("error", allowed.reason())); return; }
+                byte[] body = exchange.getRequestBody().readNBytes(4097);
+                if (body.length > 4096) throw new IllegalArgumentException("Reconciliation request too large");
+                write(exchange, 200, service.reconcileDeployment(route.tenantId(), secretRoute[1], secretRoute[3],
+                        mapper.readValue(body, StudioCatalogService.DeploymentReconcileRequest.class))); return;
+            }
             if (secretRoute.length == 3 && "deployment-environments".equals(secretRoute[0]) && "deployment-actions".equals(secretRoute[2])) {
                 exchange.getResponseHeaders().set("Cache-Control", "no-store");
                 if (!"POST".equals(exchange.getRequestMethod())) { write(exchange, 405, Map.of("error", "POST required")); return; }

@@ -371,3 +371,5 @@ Fabric pins suite/source identities and reuses worker authorization and deployme
 The worker resolves platform service aliases and credentials, observes deployment drift and runs
 bounded HTTP assertions behind the neutral FunctionalTestRunner port. No health-check substitution,
 raw response disclosure, arbitrary executable upload or automatic replay is allowed.
+
+The execution-host functional observer reuses emitter-k8s K8sCommands at compile scope; this concrete integration remains in fabric.deploy, outside neutral deployment core. Preflight failures are FAILED; post-dispatch interruption remains UNKNOWN until destination evidence or explicit operator acknowledgment.

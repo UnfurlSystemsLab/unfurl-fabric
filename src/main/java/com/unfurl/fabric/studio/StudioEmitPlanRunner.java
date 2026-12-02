@@ -182,7 +182,7 @@ final class StudioEmitPlanRunner {
             Path pinned = inputs.pinnedJars().isEmpty() ? null : copyJars(work.resolve("component-artifacts"), inputs.pinnedJars());
             byte[] bindingYaml = bindings(inputs, work, hostedCatalog);
             Path bindingPath = write(work.resolve("runtime-binding.yaml"), bindingYaml);
-            DeploymentTarget configured = runtimeTarget(inputs, runtimeInputs, work);
+            DeploymentTarget configured = runtimeTarget(inputs, runtimeInputs, work, retainedWork != null);
             DeploymentTarget target = EmitTargetInputs.forTarget(configured)
                     .contract(signedPath)
                     .profile(profilePath)
@@ -215,9 +215,9 @@ final class StudioEmitPlanRunner {
         }
     }
 
-    /** Adapter: resolves hash references only for operator paths; generated signed inputs cannot be substituted. */
+    /** Adapter: resolves immutable operator references for rendering; only retained deployment runs package inputs and stamp ownership. */
     private static DeploymentTarget runtimeTarget(Inputs inputs, com.unfurl.deployment.spi.DeploymentRuntimeInputs repository,
-            Path work) throws IOException {
+            Path work, boolean deployment) throws IOException {
         DeploymentTarget source = inputs.environment().target().deploymentTarget();
         Map<String, String> options = new LinkedHashMap<>(source.options());
         Path root = Files.createDirectories(work.resolve("runtime-inputs"));
@@ -232,13 +232,13 @@ final class StudioEmitPlanRunner {
             catch (IOException invalid) { throw new Refused("RUNTIME_INPUT_INVALID", "Runtime input is unavailable or failed verification: " + key); }
             options.remove(item.getKey());
         }
-        if ("k8s".equals(source.kind())) {
-            options.put("deploymentInstance", java.util.UUID.nameUUIDFromBytes(
-                (inputs.tenant() + "\u0000" + inputs.environment().name()).getBytes(StandardCharsets.UTF_8)).toString());
+        if (deployment && "k8s".equals(source.kind())) {
+            options.put("deploymentInstance", com.unfurl.fabric.deploy.DeploymentIdentity.instance(inputs.tenant(), inputs.environment().name()));
             options.put("deploymentRevision", inputs.signed().canonicalHash());
         }
-        if ("local-compose".equals(source.kind())) options.put("packageRuntimeInputs", "true");
-        else if (options.containsKey("runtimeSettings")) throw new Refused("RUNTIME_SETTINGS_UNSUPPORTED", "Runtime settings require local-compose");
+        if (deployment && "local-compose".equals(source.kind())) options.put("packageRuntimeInputs", "true");
+        else if (!"local-compose".equals(source.kind()) && options.containsKey("runtimeSettings")) throw new Refused("RUNTIME_SETTINGS_UNSUPPORTED", "Runtime settings require local-compose");
+        if (!deployment) options.remove("runtimeSettings");
         return new DeploymentTarget(source.kind(), source.environment(), source.region(), source.endpoint(), options, source.credentialRefs());
     }
 

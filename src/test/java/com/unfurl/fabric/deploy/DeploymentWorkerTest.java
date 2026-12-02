@@ -33,7 +33,7 @@ class DeploymentWorkerTest {
             Files.writeString(plan.resolve("changed"), "changed");
             assertThatThrownBy(() -> worker.execute(invocation)).hasMessageContaining("refused");
             assertThat(calls.get()).isZero(); Files.delete(plan.resolve("changed"));
-            assertThat(worker.execute(invocation).successful()).isTrue();
+            assertThat(worker.execute(invocation).message()).contains("Worker APPLY completed");
             assertThat(worker.execute(invocation).successful()).isTrue();
             assertThat(calls.get()).isEqualTo(1);
             assertThatThrownBy(() -> worker.execute(new DeploymentWorker.Invocation(scope, invocation.operationId(), target, "b".repeat(64))))

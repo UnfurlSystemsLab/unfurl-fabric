@@ -26,7 +26,7 @@ public final class FunctionalTargetObserver implements FunctionalTestRunner.Obse
     /** Docker Adapter: exact project/service labels, running state and immutable image IDs form the deployment baseline. */
     private void compose(DeploymentWorker.Environment scope, Path plan, Map<String, Object> observed) throws Exception {
         var desired = new ObjectMapper(new YAMLFactory()).readTree(Files.readAllBytes(plan.resolve("docker-compose.yaml"))).path("services");
-        String project = "studio-" + UUID.nameUUIDFromBytes((scope.tenant() + "\u0000" + scope.name()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String project = DeploymentIdentity.composeProject(scope.tenant(), scope.name());
         String ids = run(List.of("docker", "ps", "-a", "--filter", "label=com.docker.compose.project=" + project, "--format", "{{.ID}}"));
         List<String> names = ids.lines().filter(s -> !s.isBlank()).toList();
         if (names.isEmpty() || names.size() > 64) throw new IllegalArgumentException("Deployed containers are unavailable");
@@ -45,12 +45,7 @@ public final class FunctionalTargetObserver implements FunctionalTestRunner.Obse
 
     /** Kubernetes Adapter: owned revision-matching ready Deployments and actual pod image IDs form the baseline. */
     private void kubernetes(DeploymentTarget target, Path plan, Map<String, Object> observed) throws Exception {
-        var base = new ArrayList<String>(List.of("kubectl"));
-        for (String key : List.of("context", "namespace", "kubeconfig")) {
-            String value = target.options().get(key); if (value != null) { base.add("--" + key); base.add(value); }
-        }
-        if (target.endpoint().isPresent()) { base.add("--server"); base.add(target.endpoint().get()); }
-        base.add("--request-timeout=10s");
+        var base = com.unfurl.deploy.k8s.K8sCommands.command(target, List.of("--request-timeout=10s"));
         String selector = "unfurl.dev/deployment-instance=" + target.options().get("deploymentInstance");
         var commands = new ArrayList<>(base); commands.addAll(List.of("get", "deployments", "-l", selector, "-o", "json"));
         var deployments = json.readTree(run(commands)).path("items");

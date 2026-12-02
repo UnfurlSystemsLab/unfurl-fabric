@@ -65,6 +65,12 @@ class FabricCliAssemblyStorageTest {
                 session = service.draftSession("tenant-a", "extended", new ObjectMapper().readTree(opened.body()).path("session").path("sessionId").asText());
             }
             int catalogSize = service.listCatalogVisuals("tenant-a").entries().size();
+            // Read persisted state directly: listFiles would itself materialize a missing version and hide this regression.
+            var persisted = state.load();
+            assertThat(persisted.catalogSnapshotsByTenant().get("tenant-a").entrySet()).anySatisfy(item -> {
+                assertThat(item.getValue().catalogHash()).isEqualTo(session.baseCatalogHash());
+                assertThat(persisted.filesByTenant().get("tenant-a").get(item.getKey()).version()).isPositive();
+            });
             var reused = service.forkPublishedAssembly("tenant-a", "second-fork", request).session();
             assertThat(service.listCatalogVisuals("tenant-a").entries()).hasSize(catalogSize);
             assertThat(reused.intentLog().stream().filter(event -> event.type().equals("ADD_COMPONENT")).map(event -> event.payload().get("catalogEntryId")).toList())

@@ -100,7 +100,7 @@ public final class DeploymentWorkerServer implements AutoCloseable {
             boolean authorized = false;
             if (allowed.isArray()) for (var namespace : allowed) authorized |= namespace.asText().equals(target.options().get("namespace"));
             if (!authorized) throw new SecurityException("Kubernetes namespace is not allowed for this tenant");
-            String expected = UUID.nameUUIDFromBytes((scope.tenant() + "\u0000" + scope.name()).getBytes(StandardCharsets.UTF_8)).toString();
+            String expected = DeploymentIdentity.instance(scope.tenant(), scope.name());
             if (target.options().containsKey("deploymentInstance") && !expected.equals(target.options().get("deploymentInstance")))
                 throw new SecurityException("Kubernetes instance scope refused");
         }
@@ -161,7 +161,7 @@ public final class DeploymentWorkerServer implements AutoCloseable {
                 if ("local-compose".equals(requested.kind())) {
                     var options = new HashMap<>(requested.options());
                     options.remove("composeFile");
-                    options.put("composeProject", "studio-" + UUID.nameUUIDFromBytes((scope.tenant() + "\u0000" + scope.name()).getBytes(StandardCharsets.UTF_8)));
+                    options.put("composeProject", DeploymentIdentity.composeProject(scope.tenant(), scope.name()));
                     requested = new DeploymentTarget(requested.kind(), requested.environment(), requested.region(), requested.endpoint(), options, requested.credentialRefs());
                 }
                 DeploymentTarget target;
@@ -181,7 +181,7 @@ public final class DeploymentWorkerServer implements AutoCloseable {
                     result = new DeploymentAdapter.Result(result.successful(), result.message(), evidence);
                 }
                 var safe = new DeploymentAdapter.Result(result.successful(), result.successful()
-                        ? "Worker apply completed; application health has not been verified" : "Worker target apply failed; inspect resources before retrying", result.resources());
+                        ? "Worker " + invocation.action().name() + " completed; see separate observations" : "Worker " + invocation.action().name() + " failed; inspect resources before retrying", result.resources());
                 StudioPrivateFiles.write(resultFile, json.writeValueAsBytes(safe), false);
                 return safe;
             }

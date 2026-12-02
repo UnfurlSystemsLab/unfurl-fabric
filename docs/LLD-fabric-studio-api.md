@@ -1290,3 +1290,7 @@ Fabric pins suite/source identities and reuses worker authorization and deployme
 The worker resolves platform service aliases and credentials, observes deployment drift and runs
 bounded HTTP assertions behind the neutral FunctionalTestRunner port. No health-check substitution,
 raw response disclosure, arbitrary executable upload or automatic replay is allowed.
+
+## Deployment recovery and admission invariants
+Preparation exceptions before the durable execution-boundary marker are FAILED; exceptions after dispatch remain UNKNOWN. INSPECT provides observations, never silently clears uncertainty. An authorized operator can explicitly acknowledge an UNKNOWN operation through POST deployment-environments/{env}/deployments/{id}/reconcile with acknowledgeEffects=true and a nonblank bounded reason. Under the environment lock, reconcile first reads durable worker evidence; unresolved uncertainty is retained in observations while the operation becomes FAILED, permitting a consciously chosen new operation without automatic replay. The UI requires explicit acknowledgment and a reason.
+Preview emission never enables deploy-only runtime packaging or Kubernetes ownership preparation. Runtime-input references needed by renderers may be materialized for preview, but operator directories are not snapshotted. Release forks reuse admission preparation and catalog version recording inside the same rollback boundary. Environment save validates numeric rollout timeouts in 1..600. Scoped identity and Compose project derivation share one helper.
