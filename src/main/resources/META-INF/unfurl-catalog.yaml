@@ -66,6 +66,36 @@ claim:
       stability: EVOLVING
       version: 0.1.0
       metered: false
+    - capability: fabric.deployment.secrets
+      description: Provisions tenant and environment scoped runtime secrets through the host SecretResolver port; exposes availability metadata only.
+      consumer_access: NAMED_COMPONENTS_ONLY
+      offer_interface:
+        interface_kind: HTTP_API
+        details:
+          route: /studio/tenants/{tenantId}/deployment-environments/{name}/secrets
+      stability: EVOLVING
+      version: 0.1.0
+      metered: false
+    - capability: fabric.deployment.operations
+      description: Discovers platform target adapters and submits revision-pinned deployment operations through the deployment lifecycle port.
+      consumer_access: NAMED_COMPONENTS_ONLY
+      offer_interface:
+        interface_kind: HTTP_API
+        details:
+          route: /studio/tenants/{tenantId}/assemblies/{assemblyId}/sessions/{sessionId}/deployments
+      stability: EVOLVING
+      version: 0.1.0
+      metered: false
+    - capability: fabric.signing.setup
+      description: Provisions a durable tenant signing identity and separately approves its public fingerprint without exposing private material.
+      consumer_access: NAMED_COMPONENTS_ONLY
+      offer_interface:
+        interface_kind: HTTP_API
+        details:
+          route: /studio/tenants/{tenantId}/signing-key
+      stability: EVOLVING
+      version: 0.1.0
+      metered: false
     - capability: fabric.deployment.resolve
       description: Resolves deployment shape choices from component claims, substrate support, and deployment policy without making Studio layout authoritative.
       consumer_access: NAMED_COMPONENTS_ONLY

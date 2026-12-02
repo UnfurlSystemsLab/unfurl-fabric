@@ -4,6 +4,22 @@ This document captures the local build and verification contract for `unfurl-fab
 
 ## Module
 
+Studio target-bound execution consumes deployment-spi transitively through emitter-spi. It adds
+`StudioDeploymentOperations` (private journal/executor), retained `StudioEmitPlanRunner` realization
+and tenant API routes described in the Studio LLD. Keep SDK/process integration behind installed
+target adapters. Validate durable idempotency, environment locks, stale snapshot refusal and UI
+transport; do not count apply results as live health or performance validation.
+
+The execution-host adapter uses neutral `DeploymentWorker`. Test actual authenticated HTTP with
+controlled target effects, destination idempotency and uncertainty, scope/path/digest refusal,
+and immutable Compose named-volume delivery. `Dockerfile.worker` adds CLI tools only to a dedicated
+worker image. Studio never mounts a Docker socket; execution profiles remain platform configuration.
+
+Studio deployment-secret setup implements the substrate `SecretResolver` port. The filesystem adapter stores AES-GCM
+ciphertext and an owner-only master key under `studio-deployment-secrets/` beside state. No secret is stored in state,
+snapshots, diagnostics or exports. The CLI resolves explicit `--studio-tenant` and `--studio-environment` inputs through
+this port only at local Compose apply; optional `--studio-state-path` selects the shared state/secret storage location.
+
 ```text
 unfurl-fabric
 groupId: com.unfurl.fabric
@@ -327,3 +343,31 @@ This repository participates in the `UnfurlSystemsLab` private Maven package cha
 - Credentials: local and CI Maven settings must provide server id `github`; use `CI_REPO_TOKEN` or a PAT with `repo`, `workflow`, `read:packages`, and `write:packages` for central Lab package dispatch/publish and cross-repository private dependency reads.
 - Component CI must use `CI_REPO_TOKEN` for internal package reads and root workflow dispatch; it must fail before Maven verify when that token is unavailable rather than falling back to the repository-scoped `GITHUB_TOKEN`.
 - Bootstrap order: publish all runtime/library dependencies through `unfurl-deploy-emitter` and `unfurl-foundry` before publishing `unfurl-fabric`; publish advisor artifacts after Fabric.
+
+## Studio published-release fork
+Reuse AssemblyStorageService verification and artifact admission; add tenant-approved release listing and atomic draft fork routes, persisted source/pin provenance and restored needs. Test tamper refusal, unknown tenant/release, destination conflict, persistence/restart and editable unsigned membership.
+# Studio signing-key ownership
+
+The Studio application layer owns a signing-key repository port returning the existing Fabric/DCP signer. Its file
+adapter generates P-256 keys and persists tenant-scoped PKCS#8/X.509 material in `studio-signing/` beside Studio state,
+with owner-only filesystem permissions. HTTP adapters expose status, generation and explicit fingerprint trust
+approval under the existing tenant access policy. No UI key is included in snapshots, diagnostics, exports or logs.
+An ephemeral Studio cannot provision a key: durable state is required. Configured host keys and trust retain priority.
+
+## CLI/Studio deployment sequence (D-SEQ)
+
+Follow `../../unfurl-deployment/docs/LLD-deployment-lifecycle.md`, D-SEQ. Studio exposes tenant-scoped runtime ZIP upload and hash-pinned environment input references plus typed per-service runtime settings. Compose packages read-only inputs inside the manifest tree, validates images/configuration and waits for startup. Apply and observed health remain separate. Existing signed identity enforcement and secret ports are unchanged. No CLI shell invocation or arbitrary executable adapter is accepted.
+
+## Kubernetes lifecycle D-K8S
+
+Follow the D-K8S contract in `../../unfurl-deployment/docs/LLD-deployment-lifecycle.md`: retained target/digest, source-pinned asynchronous actions, stable ownership and optimistic resource preconditions. UI offers validate, live inspect, stop, resume and owned-resource removal only when advertised. Kubernetes manifest/apply providers own concrete operations; Fabric and core remain protocol neutral.
+
+
+## Functional tests D-FT
+
+Follow `../../unfurl-deployment/docs/LLD-deployment-lifecycle.md`, D-FT. Studio offers a scoped
+HTTP-suite editor/import, explicit Run acknowledgment, cancellation and durable per-case results.
+Fabric pins suite/source identities and reuses worker authorization and deployment serialization.
+The worker resolves platform service aliases and credentials, observes deployment drift and runs
+bounded HTTP assertions behind the neutral FunctionalTestRunner port. No health-check substitution,
+raw response disclosure, arbitrary executable upload or automatic replay is allowed.

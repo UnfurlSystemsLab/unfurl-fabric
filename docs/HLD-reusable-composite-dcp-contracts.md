@@ -152,3 +152,6 @@ Definitions and profiles are existing formats, not a new DCP wire format. `assem
 - Resolve remaining dependency/profile enforcement and richer environment-model gaps before using those unsupported semantics. Published identity is currently associated through the signed release index; runtime aggregate identity is preserved.
 - Source publishers, compiler signers, and deployment owners provide explicit keys pinned by host policy. Remote registry publication/promotion and production workload conformance remain deployment-owner decisions.
 - Concrete product definitions must use real admitted claims and actual conformance tests. The storage lifecycle is tested for all three families; it does not itself certify a deployed Flow/Foundry/Kotak workload.
+
+## Studio release forks
+Studio creates a fresh editable assembly from a host-approved verified release. Preserve source definition, needs and exact artifact pins as origin provenance. Restore component membership through draft intents, never import compile records, signatures, bindings or runtime workloads. The original release is immutable. Extending Foundry with Flow produces a flow-foundry realization when republished.

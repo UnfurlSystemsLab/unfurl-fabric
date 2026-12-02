@@ -70,6 +70,139 @@ public final class StudioTenantHandler {
                 write(exchange, 403, Map.of("error", access.reason()));
                 return;
             }
+            String[] secretRoute = route.tail().split("/", -1);
+            if ("deployment-runtime-inputs".equals(route.tail())) {
+                exchange.getResponseHeaders().set("Cache-Control", "no-store");
+                if (!"POST".equals(exchange.getRequestMethod())) { write(exchange, 405, Map.of("error", "POST ZIP required")); return; }
+                var allowed = deploymentAccess(exchange, route.tenantId());
+                if (!allowed.allowed()) { write(exchange, 403, Map.of("error", allowed.reason())); return; }
+                byte[] body = exchange.getRequestBody().readNBytes(23 * 1024 * 1024 + 1);
+                if (body.length > 23 * 1024 * 1024) { write(exchange, 413, Map.of("error", "Runtime ZIP request is too large")); return; }
+                var input = mapper.readTree(body);
+                if (input == null || !input.path("archiveBase64").isTextual()) throw new IllegalArgumentException("Runtime ZIP archiveBase64 is required");
+                byte[] archive = java.util.Base64.getDecoder().decode(input.path("archiveBase64").asText());
+                try { write(exchange, 201, Map.of("reference", service.storeDeploymentRuntimeInput(route.tenantId(), archive))); }
+                catch (IOException invalid) { write(exchange, 400, Map.of("error", "Runtime ZIP is invalid, oversized or storage is unavailable")); }
+                return;
+            }
+
+            if ("deployment-targets".equals(route.tail()) && "GET".equals(exchange.getRequestMethod())) {
+                write(exchange, 200, service.deploymentTargets()); return;
+            }
+            if (secretRoute.length == 3 && "deployment-environments".equals(secretRoute[0])
+                    && ("capabilities".equals(secretRoute[2]) || "deployments".equals(secretRoute[2]))) {
+                exchange.getResponseHeaders().set("Cache-Control", "no-store");
+                if (!"GET".equals(exchange.getRequestMethod())) { write(exchange, 405, Map.of("error", "GET required")); return; }
+                if ("capabilities".equals(secretRoute[2]) && !deploymentAccess(exchange, route.tenantId()).allowed()) {
+                    write(exchange, 200, Map.of("availability", Map.of("available", false,
+                            "message", "Deployment requires a platform-authorized Studio operator"))); return;
+                }
+                write(exchange, 200, "capabilities".equals(secretRoute[2])
+                        ? service.deploymentCapabilities(route.tenantId(), secretRoute[1])
+                        : service.deploymentHistory(route.tenantId(), secretRoute[1]));
+                return;
+            }
+            if (secretRoute.length >= 3 && "deployment-environments".equals(secretRoute[0])
+                    && ("functional-tests".equals(secretRoute[2]) || "functional-test-capabilities".equals(secretRoute[2]))) {
+                exchange.getResponseHeaders().set("Cache-Control", "no-store");
+                var allowed = deploymentAccess(exchange, route.tenantId());
+                if (!allowed.allowed()) { write(exchange, 403, Map.of("error", allowed.reason())); return; }
+                if (secretRoute.length == 3 && "functional-test-capabilities".equals(secretRoute[2]) && "GET".equals(exchange.getRequestMethod())) {
+                    write(exchange, 200, service.functionalTestCapabilities(route.tenantId(), secretRoute[1])); return;
+                }
+                if (secretRoute.length == 5 && "functional-tests".equals(secretRoute[2]) && "cancel".equals(secretRoute[4]) && "POST".equals(exchange.getRequestMethod())) {
+                    write(exchange, 202, service.cancelFunctionalTests(route.tenantId(), secretRoute[1], secretRoute[3])); return;
+                }
+                if (secretRoute.length == 3 && "functional-tests".equals(secretRoute[2]) && "POST".equals(exchange.getRequestMethod())) {
+                    byte[] body = exchange.getRequestBody().readNBytes(65537);
+                    if (body.length > 65536) throw new IllegalArgumentException("Functional suite request exceeds 64 KiB");
+                    write(exchange, 202, service.runFunctionalTests(route.tenantId(), secretRoute[1],
+                            mapper.copy().enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                                    .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(body, StudioCatalogService.FunctionalTestRequest.class))); return;
+                }
+                write(exchange, 405, Map.of("error", "Unsupported functional test route or method")); return;
+            }
+            if (secretRoute.length == 3 && "deployment-environments".equals(secretRoute[0]) && "deployment-actions".equals(secretRoute[2])) {
+                exchange.getResponseHeaders().set("Cache-Control", "no-store");
+                if (!"POST".equals(exchange.getRequestMethod())) { write(exchange, 405, Map.of("error", "POST required")); return; }
+                var allowed = deploymentAccess(exchange, route.tenantId());
+                if (!allowed.allowed()) { write(exchange, 403, Map.of("error", allowed.reason())); return; }
+                byte[] body = exchange.getRequestBody().readNBytes(16385);
+                if (body.length > 16384) throw new IllegalArgumentException("Lifecycle request too large");
+                write(exchange, 202, service.deploymentAction(route.tenantId(), secretRoute[1],
+                        mapper.readValue(body, StudioCatalogService.DeploymentActionRequest.class))); return;
+            }
+            if ("assemblies/{assemblyId}/sessions/{sessionId}/deployments".equals(route.tail())) {
+                exchange.getResponseHeaders().set("Cache-Control", "no-store");
+                if (!"POST".equals(exchange.getRequestMethod())) { write(exchange, 405, Map.of("error", "POST required")); return; }
+                StudioAccessDecision deploymentAccess = deploymentAccess(exchange, route.tenantId());
+                if (!deploymentAccess.allowed()) { write(exchange, 403, Map.of("error", deploymentAccess.reason())); return; }
+                byte[] body = exchange.getRequestBody().readNBytes(16385);
+                if (body.length > 16384) throw new IllegalArgumentException("Deployment request is too large");
+                write(exchange, 202, service.deploySession(route.tenantId(), route.assemblyId(), route.sessionId(),
+                        mapper.readValue(body, StudioCatalogService.DeploymentRequest.class)));
+                return;
+            }
+            if (secretRoute.length >= 3 && "deployment-environments".equals(secretRoute[0]) && "secrets".equals(secretRoute[2])) {
+                exchange.getResponseHeaders().set("Cache-Control", "no-store");
+                String environment = secretRoute[1];
+                if (secretRoute.length == 3 && "GET".equals(exchange.getRequestMethod())) {
+                    write(exchange, 200, service.deploymentSecretStatus(route.tenantId(), environment));
+                } else if (secretRoute.length == 4 && "PUT".equals(exchange.getRequestMethod())) {
+                    byte[] bytes = exchange.getRequestBody().readNBytes(65537);
+                    if (bytes.length > 65536) throw new IllegalArgumentException("SECRET_INPUT_INVALID: request is too large");
+                    try {
+                        var body = mapper.readTree(bytes);
+                        if (body == null || !body.isObject() || !body.path("value").isTextual() || !body.path("expectedRevision").isTextual())
+                            throw new IllegalArgumentException("SECRET_INPUT_INVALID: value and expectedRevision are required");
+                        char[] value = body.path("value").asText().toCharArray();
+                        try { write(exchange, 200, service.saveDeploymentSecret(route.tenantId(), environment, secretRoute[3], body.path("expectedRevision").asText(), value)); }
+                        finally { java.util.Arrays.fill(value, '\0'); }
+                    } finally { java.util.Arrays.fill(bytes, (byte) 0); }
+                } else if (secretRoute.length == 4 && "DELETE".equals(exchange.getRequestMethod())) {
+                    write(exchange, 200, service.removeDeploymentSecret(route.tenantId(), environment, secretRoute[3], queryParam(exchange, "expectedRevision")));
+                } else { write(exchange, 405, Map.of("error", "secret setup supports GET metadata, PUT value and DELETE value")); }
+                return;
+            }
+            if ("signing-key".equals(route.tail()) || "signing-key/trust".equals(route.tail())) {
+                exchange.getResponseHeaders().set("Cache-Control", "no-store");
+                if ("signing-key".equals(route.tail()) && "GET".equals(exchange.getRequestMethod())) {
+                    write(exchange, 200, service.signingKey(route.tenantId()));
+                } else if ("signing-key".equals(route.tail()) && "POST".equals(exchange.getRequestMethod())) {
+                    write(exchange, 200, service.generateSigningKey(route.tenantId()));
+                } else if ("signing-key/trust".equals(route.tail()) && "POST".equals(exchange.getRequestMethod())) {
+                    var body = mapper.readTree(exchange.getRequestBody());
+                    if (body == null || !body.isObject()) throw new IllegalArgumentException("SIGNING_FINGERPRINT_REQUIRED: approve a public fingerprint");
+                    write(exchange, 200, service.trustSigningKey(route.tenantId(), body.path("fingerprint").asText("")));
+                } else {
+                    write(exchange, 405, Map.of("error", "signing setup supports GET status and POST generation or trust"));
+                }
+                return;
+            }
+            if ("published-assemblies".equals(route.tail()) && "GET".equals(exchange.getRequestMethod())) {
+                try {
+                    write(exchange, 200, service.publishedAssemblies(route.tenantId()));
+                } catch (IOException unavailable) {
+                    write(exchange, 400, Map.of("code", "RELEASE_UNAVAILABLE", "error", "Published releases could not be verified; check repository configuration and trust keys."));
+                }
+                return;
+            }
+            if ("assemblies/{assemblyId}/fork-release".equals(route.tail())) {
+                if ("POST".equals(exchange.getRequestMethod())) {
+                    var request = mapper.readValue(exchange.getRequestBody(),
+                            com.unfurl.fabric.studio.StudioPublishedAssemblies.ForkRequest.class);
+                    try {
+                        write(exchange, 201, service.forkPublishedAssembly(route.tenantId(), route.assemblyId(), request));
+                    } catch (IOException unavailable) {
+                        write(exchange, 400, Map.of("code", "RELEASE_UNAVAILABLE", "error", "The published release could not be verified or read; no draft was created."));
+                    }
+                    return;
+                }
+                if ("GET".equals(exchange.getRequestMethod())) {
+                    write(exchange, 200, service.releaseOrigin(route.tenantId(), route.assemblyId()));
+                    return;
+                }
+            }
             if ("GET".equals(exchange.getRequestMethod()) && route.catalogList()) {
                 write(exchange, 200, service.listCatalogVisuals(route.tenantId(), queryParam(exchange, "catalogFileId")));
                 return;
@@ -368,6 +501,8 @@ public final class StudioTenantHandler {
                 return;
             }
             write(exchange, 404, Map.of("error", "unknown Studio tenant route"));
+        } catch (com.unfurl.fabric.studio.FileStudioDeploymentSecrets.Conflict ex) {
+            write(exchange, 409, Map.of("code", "SECRET_REVISION_CONFLICT", "error", ex.getMessage()));
         } catch (StudioDeploymentEnvironments.Invalid ex) {
             // Every problem with its field path, so the editor can mark each field (LLD, Deployment Environments).
             write(exchange, 400, Map.of("error", ex.getMessage(), "code", StudioDeploymentEnvironments.INVALID,
@@ -380,9 +515,16 @@ public final class StudioTenantHandler {
         } catch (JsonProcessingException ex) {
             write(exchange, 400, Map.of("error", "malformed json body"));
         } catch (IllegalStateException ex) {
+            if (ex.getMessage() != null && ex.getMessage().startsWith("SIGNING_")) {
+                write(exchange, 500, Map.of("error", ex.getMessage()));
+                return;
+            }
             Throwable cause = ex.getCause();
             if (cause instanceof IOException io) {
-                throw io;
+                // Adapter boundary: preserve a JSON error for clients while retaining filesystem details in server logs.
+                io.printStackTrace(System.err);
+                write(exchange, 500, Map.of("code", "STUDIO_STORAGE_FAILED", "error", "Studio storage operation failed; inspect Fabric server logs for details"));
+                return;
             }
             write(exchange, 500, Map.of("error", ex.getMessage()));
         } catch (IllegalArgumentException ex) {
@@ -451,6 +593,13 @@ public final class StudioTenantHandler {
                 + "data: " + new String(json, StandardCharsets.UTF_8) + "\n\n";
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         return bytes;
+    }
+
+    /** Authorization Adapter: deployment side effects require platform operator permission in authenticated Studio. */
+    private StudioAccessDecision deploymentAccess(HttpExchange exchange, String routeTenant) {
+        return accessPolicy.authorizeDeployment(StudioPrincipal.fromHeaders(routeTenant,
+                exchange.getRequestHeaders().getFirst("X-Unfurl-Tenant"), exchange.getRequestHeaders().getFirst("X-Unfurl-User"),
+                exchange.getRequestHeaders().getFirst("X-Unfurl-Tenant-Memberships")));
     }
 
     private StudioAccessDecision authorize(HttpExchange exchange, String routeTenant) {

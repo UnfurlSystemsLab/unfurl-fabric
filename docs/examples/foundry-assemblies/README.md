@@ -310,6 +310,54 @@ the same bundle Studio's compile produces; [Export a package that starts](#expor
 uses Studio's. Foundry on its own needs no bundle, so a Foundry-only package can be built from the
 command line, as the next section shows.
 
+## Follow the same sequence in Studio
+
+Studio can now retain runtime configuration and deploy through the shared emitter/worker path.
+This follows the preparation in the Foundry-only example below; creating an emit preview alone
+still does not start a container.
+
+1. Compile with signing and verify the intended Foundry-only draft. No Flow workflow input is
+   needed when Flow is absent from the signed composition.
+2. In **Manage environments**, choose `local-compose` and the installed `local-docker` worker.
+3. ZIP the **contents** of `unfurl-foundry/deployment` (so `profiles/` is at the archive root).
+   Under **Runtime configuration input**, enter `foundryDeploymentRootPath` and upload the ZIP.
+   It is retained for this tenant under a `sha256:` reference. Upload non-secret configuration
+   only; use **Configure deployment secrets** for credential values.
+4. In **Service runtime settings (JSON)**, provide real image and launch settings. For the
+   no-identity local example, the equivalent of `compose-development-foundry-only.yaml` is:
+
+   ```json
+   {
+     "foundry": {
+       "image": "unfurl-foundry:assembly-guide",
+       "publishedPorts": { "7979": 17979 },
+       "environment": {
+         "UNFURL_FOUNDRY_PROFILE": "profiles/foundry-runtime-profile.yaml"
+       },
+       "stateMounts": { "foundry-dev-state": "/opt/unfurl/foundry/.foundry" }
+     }
+   }
+   ```
+
+   This assumes the image has already been built on the execution host. Select **Image pull policy**
+   `never` for that local image, or select a registry image with the appropriate pull policy.
+   Port `17979` avoids the development stack's `7979`; the internal endpoint remains `7979`.
+   Published ports configured this way bind to loopback. Identity in the signed composition still
+   requires the secured profile and its complete runtime configuration; this example does not
+   disable signed identity requirements. Agent definitions and workflows remain runtime inputs.
+5. Save the environment, review the emit plan and provision the requested credential key.
+6. Click **Deploy to environment**. Studio stages runtime directories under the hashed package,
+   and the worker validates Compose configuration, applies and waits for startup (180 seconds by
+   default; **Startup timeout** accepts 1..600 seconds).
+7. Read **Startup observations** separately from apply status. `healthy` is reported only from
+   the image's health check; `running-unchecked` means no health check established readiness.
+   Functional, performance and concurrency tests are separate lifecycle work.
+
+These service settings also work for ordinary declared services: replace the service name, image,
+ports and launcher inputs. No product-specific Studio code is needed. CLI targets can enable
+`packageRuntimeInputs: "true"` and supply the same `runtimeSettings` JSON to produce the same
+portable package. Direct CLI mounting remains available when packaging is not requested.
+
 ## Start a Foundry-only package
 
 Foundry needs only its deployment folder, so this route uses the command line alone. Compile and sign
@@ -1407,3 +1455,33 @@ compiled contract that includes Flow into this family fails, because the family 
 - [Fabric Studio API](../../LLD-fabric-studio-api.md): every route
 - [Reusable assemblies](../../../assemblies/README.md): source layout and storage
 - [Foundry deployment](../../../../unfurl-foundry/deployment/README.md): agents, models and tools
+
+## Extend a published flavour in Studio
+
+The palette's **Published assemblies** picker creates a new editable draft from an approved release. An operator
+configures the host with `UNFURL_STUDIO_PUBLISHED_ASSEMBLIES`, a JSON array such as:
+
+```json
+[{"tenantId":"tenant-local","id":"foundry-standard","repository":"C:/releases","uri":"urn:example:assembly:agent-only","version":"1.0.0"}]
+```
+
+Configure Studio's existing trust-key directory with the release publisher and compiler public keys. Each entry is
+approved only for its named tenant. The UI never accepts a server repository path. Restart Studio after changing its
+process environment; Refresh releases rereads the configured repository and verifies its release.
+
+1. In the palette choose the release, enter a **new assembly id** and optional draft name, then **Create editable draft**.
+2. Studio opens the new draft with the release's exact component jars selected and its original needs preserved. The
+   source and origin are visible under **Released source**. No old compiled contract is presented as current.
+3. Add Flow from the tenant catalog, connect/configure components as usual, and compile and sign the expanded draft.
+   Agent definitions and workflow definitions are runtime workload configuration and are not part of this operation.
+4. To publish the extension, use a new publisher source under `assemblies/flow-foundry/<name>`. Start with the fork's
+   retained definition and needs (also returned by `GET /studio/tenants/{tenant}/assemblies/{id}/fork-release`), choose
+   the new logical identity/claim version and public offers, and add `workflow.execute` to the required needs if it is
+   part of the new public composition. Use the existing compile/sign/assembly-publish commands above with the exact
+   original component jars plus the newly selected jars. Publish a new release version; the old release is unchanged.
+
+Forking verifies signatures, payload hashes and closure, then performs normal Studio artifact admission. Missing or
+invalid artifacts, coordinate/identity conflicts, unknown tenant releases and existing destinations are refused.
+Fork metadata and inventory survive restart. Runtime bindings, credentials, deployment environments and old compile
+records are never copied. This restores editable source; it does not wrap an existing live deployment or treat the
+release as an opaque nested component.

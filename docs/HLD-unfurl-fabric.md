@@ -4,6 +4,15 @@
 
 ## Responsibilities
 
+Studio's deployment host reuses the target-kind adapter contracts in
+`unfurl-deployment/docs/design.md`. Deployment machinery is installed by the platform and never
+added to the application's component catalog. Signed application compilation remains distinct from
+durable environment apply operations. An environment may select an operator-installed execution
+worker profile through the neutral `DeploymentWorker` port. The initial authenticated worker uses
+the same absolute shared workspace; it is not arbitrary remote file delivery or cloud provisioning.
+Studio has no Docker socket in this topology. Worker transport authentication is mandatory,
+independent of optional application identity in the signed contract.
+
 - Scan component artifacts into a catalog of DCP-backed claims.
 - Match declared needs against catalog offers and dependencies.
 - Score and select valid composition candidates.
@@ -13,6 +22,11 @@
 - Serve Fabric Studio HTTP endpoints for catalog browsing, authoring, shared draft sessions, layout state, dynamic DCP projection, and deployment resolution.
 
 ## Non-Responsibilities
+
+Studio may provision runtime deployment secrets through the substrate `SecretResolver` port, scoped by tenant and
+deployment environment. Its local adapter encrypts values outside state/snapshots and returns availability only.
+Local Compose apply resolves the emitted manifest's requested names into a private temporary env file, removed after
+apply. Provisioning never starts workloads; runtime apply remains the deploy-emitter backend's responsibility.
 
 - Running production component workloads.
 - Owning the browser UI; Studio UI lives in `unfurl-ui`.
@@ -117,3 +131,30 @@ signing, validation, and CLI lifecycle. The source publisher and deployment owne
 - Ambiguous selection requires an explicit operator or CLI choice.
 - Studio endpoints are development-oriented unless surrounded by an authenticated deployment boundary.
 
+# Studio-managed signing keys
+
+Studio may provision a tenant signing identity through a signing-key repository port. The filesystem adapter stores
+private material outside Studio snapshots and exports, in owner-restricted storage beside the state file. The existing
+DCP signer remains the only signing implementation consumed by compile and emit. Operator-provided host keys take
+precedence; the UI cannot replace them. Provisioning and trust approval are distinct explicit operations. A generated
+key is not trusted until its public fingerprint is approved; approval applies only to that tenant and does not change
+an operator-configured trust directory. No private material is returned to the browser.
+
+
+## CLI/Studio deployment sequence (D-SEQ)
+
+Follow `../../unfurl-deployment/docs/LLD-deployment-lifecycle.md`, D-SEQ. Studio exposes tenant-scoped runtime ZIP upload and hash-pinned environment input references plus typed per-service runtime settings. Compose packages read-only inputs inside the manifest tree, validates images/configuration and waits for startup. Apply and observed health remain separate. Existing signed identity enforcement and secret ports are unchanged. No CLI shell invocation or arbitrary executable adapter is accepted.
+
+## Kubernetes lifecycle D-K8S
+
+Follow the D-K8S contract in `../../unfurl-deployment/docs/LLD-deployment-lifecycle.md`: retained target/digest, source-pinned asynchronous actions, stable ownership and optimistic resource preconditions. UI offers validate, live inspect, stop, resume and owned-resource removal only when advertised. Kubernetes manifest/apply providers own concrete operations; Fabric and core remain protocol neutral.
+
+
+## Functional tests D-FT
+
+Follow `../../unfurl-deployment/docs/LLD-deployment-lifecycle.md`, D-FT. Studio offers a scoped
+HTTP-suite editor/import, explicit Run acknowledgment, cancellation and durable per-case results.
+Fabric pins suite/source identities and reuses worker authorization and deployment serialization.
+The worker resolves platform service aliases and credentials, observes deployment drift and runs
+bounded HTTP assertions behind the neutral FunctionalTestRunner port. No health-check substitution,
+raw response disclosure, arbitrary executable upload or automatic replay is allowed.

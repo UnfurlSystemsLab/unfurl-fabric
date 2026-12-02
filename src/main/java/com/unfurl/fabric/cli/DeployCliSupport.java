@@ -59,6 +59,7 @@ final class DeployCliSupport {
                 args.optionalPath("flow-config"),
                 args.optionalPath("flow-secrets"),
                 ServiceMountOptions.parse(args.all("service-config"), args.all("service-secrets")));
+        validateStudioSecrets(args, target);
         EmitterConfig config = new EmitterConfig(target, target.options(), true);
         DeployEmitter backend = new EmitterBootstrap().create(config);
         EmitRequest request = new EmitRequest(
@@ -190,6 +191,38 @@ final class DeployCliSupport {
 
     static ApplyResult apply(Path planDir, DeploymentTarget target, boolean dryRun) {
         return new ApplyDriver().apply(planDir, target, dryRun);
+    }
+
+    /** Adapter: optional Studio tenant/environment secrets are resolved only for apply, never during emit or export. */
+    static ApplyResult apply(CliArgs args, Path planDir, DeploymentTarget target, boolean dryRun) {
+        if (!usesStudioSecrets(args)) return apply(planDir, target, dryRun);
+        validateStudioSecrets(args, target);
+        if (args.get("studio-tenant") == null || args.get("studio-environment") == null)
+            throw FabricCliException.usage("Studio secret apply requires --studio-tenant and --studio-environment");
+        Path statePath = args.optionalPath("studio-state-path");
+        var state = new com.unfurl.fabric.studio.StudioStateStore(statePath == null ? com.unfurl.fabric.studio.StudioStateStore.defaultPath() : statePath);
+        String tenant = args.get("studio-tenant");
+        String environment = args.get("studio-environment");
+        var saved = state.load().environmentsByTenant().getOrDefault(tenant, Map.of()).get(environment);
+        if (saved == null || !"local-compose".equals(saved.target().kind()))
+            throw FabricCliException.usage("Studio secret apply requires a saved local-compose environment in the addressed tenant");
+        return new com.unfurl.fabric.deploy.StudioSecretApply().apply(planDir, target, tenant, environment,
+                new com.unfurl.fabric.studio.FileStudioDeploymentSecrets(state), dryRun,
+                effective -> apply(planDir, effective, dryRun));
+    }
+
+    /** Detects all Studio secret flags so incomplete/stitched scopes cannot be silently ignored. */
+    static boolean usesStudioSecrets(CliArgs args) {
+        return args.has("studio-tenant") || args.has("studio-environment") || args.has("studio-state-path");
+    }
+
+    /** Input guard: unsupported or incomplete secret scopes are errors even when a deploy would otherwise skip apply. */
+    private static void validateStudioSecrets(CliArgs args, DeploymentTarget target) {
+        if (!usesStudioSecrets(args)) return;
+        if (args.get("studio-tenant") == null || args.get("studio-environment") == null)
+            throw FabricCliException.usage("Studio secret apply requires --studio-tenant and --studio-environment");
+        if (!"local-compose".equals(target.kind())) throw FabricCliException.usage("Studio secret apply supports local-compose only");
+        if (target.options().containsKey("secretsFile")) throw FabricCliException.usage("choose Studio secrets or secretsFile, not both");
     }
 
     static DeploymentTarget loadTarget(String value) {

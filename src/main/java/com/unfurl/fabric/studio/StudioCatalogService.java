@@ -156,6 +156,7 @@ public final class StudioCatalogService {
      * Runs emit-plan previews in isolated, deleted folders (LLD-fabric-studio-api, StudioEmitPlanPreview), with the
      * emitters the server installs; {@link #useEmitters} replaces the discovery.
      */
+    private com.unfurl.deployment.spi.DeploymentRuntimeInputs deploymentRuntimeInputs;
     private volatile StudioEmitPlanRunner emitPlanRunner = new StudioEmitPlanRunner();
     /** One lock per session, so at most one preview runs per session at a time. */
     private final Map<String, Object> emitPlanLocks = new ConcurrentHashMap<>();
@@ -181,6 +182,187 @@ public final class StudioCatalogService {
     private final StudioCompiledContractStore compiledStore;
     /** Reads a record's stored envelopes back for contract-diff and verify. */
     private final StudioCompiledContractReader compiledReader;
+    /** Signing-key repository port; private material stays outside Studio snapshots and exports. */
+    private final StudioSigningKeys signingKeys;
+    /** SecretResolver-backed deployment provisioning, kept outside snapshots and compile inputs. */
+    private final StudioDeploymentSecrets deploymentSecrets;
+    private final StudioDeploymentOperations deploymentOperations;
+    private final com.unfurl.fabric.deploy.StudioDeploymentWorkers deploymentWorkers;
+
+    /** Command DTO: clients pin both application and environment snapshots, and supply an idempotent operation UUID. */
+    public record DeploymentRequest(String environment, String operationId, String contractHash, String environmentHash,
+                                    StudioDeploymentPolicyDraft deploymentPolicy) {}
+    private volatile java.util.function.Supplier<com.unfurl.deployment.spi.DeploymentAdapters> deploymentAdapterRegistry =
+            () -> new com.unfurl.deploy.core.EmitterBootstrap().deploymentAdapters();
+
+    /** Query Adapter: installed target schemas are platform metadata, not entries in an application catalog. */
+    public Object deploymentTargets() {
+        return deploymentAdapterRegistry.get().descriptors().stream().map(deploymentWorkers::descriptor).toList();
+    }
+
+    /** Target-bound discovery: application catalogs never register deployment machinery. */
+    public Object deploymentCapabilities(String tenant, String environment) {
+        var env = environments.find(normalizeTenant(tenant), environment)
+                .orElseThrow(() -> new IllegalArgumentException("Unknown deployment environment"));
+        try {
+            var registry = deploymentAdapterRegistry.get();
+            var adapter = deploymentWorkers.select(registry.require(env.target().kind()), normalizeTenant(tenant), environment, env.target().deploymentTarget());
+            var problems = registry.validate(env.target().deploymentTarget());
+            if (!problems.isEmpty()) return Map.of("descriptor", adapter.descriptor(), "availability",
+                    new com.unfurl.deployment.spi.DeploymentAdapter.Availability(false, String.join("; ", problems)));
+            return Map.of("descriptor", adapter.descriptor(), "availability", store == null
+                    ? new com.unfurl.deployment.spi.DeploymentAdapter.Availability(false, "Durable deployment storage is required")
+                    : adapter.availability(env.target().deploymentTarget()));
+        } catch (IllegalArgumentException unsupported) {
+            return Map.of("availability", Map.of("available", false, "message", "No lifecycle adapter installed for this target kind"));
+        }
+    }
+
+    /** Query Facade: tenant/environment scoped durable history, not an assertion about live workload health. */
+    public Object deploymentHistory(String tenant, String environment) {
+        environments.find(normalizeTenant(tenant), environment)
+                .orElseThrow(() -> new IllegalArgumentException("Unknown deployment environment"));
+        return deploymentOperations.list(normalizeTenant(tenant), environment);
+    }
+
+    /** Command Facade: probes outside the service lock, rechecks snapshot freshness, and dispatches through the target port. */
+    public Object deploySession(String tenant, String assembly, String session, DeploymentRequest request) {
+        if (request == null || request.environment() == null || request.operationId() == null)
+            throw new IllegalArgumentException("Deployment environment and operation ID are required");
+        PreparedEmitPlan prepared;
+        synchronized (this) {
+            prepared = prepareEmitPlan(tenant, assembly, session, request.environment(), Optional.ofNullable(request.deploymentPolicy()));
+        }
+        if (prepared.refusal() != null) throw new IllegalArgumentException(prepared.refusal().code() + ": " + prepared.refusal().message());
+        if (!prepared.inputs().signed().canonicalHash().equals(request.contractHash())
+                || !prepared.environmentSha256().equals(request.environmentHash()))
+            throw new IllegalArgumentException("DEPLOYMENT_STALE: refresh the compile and environment preview before deploying");
+        var registry = deploymentAdapterRegistry.get();
+        var adapter = deploymentWorkers.select(registry.require(prepared.inputs().environment().target().kind()),
+                normalizeTenant(tenant), request.environment(), prepared.inputs().environment().target().deploymentTarget());
+        var problems = registry.validate(prepared.inputs().environment().target().deploymentTarget());
+        if (!problems.isEmpty()) throw new IllegalArgumentException("DEPLOYMENT_INPUT_INVALID: " + String.join("; ", problems));
+        if (!adapter.descriptor().actions().contains(com.unfurl.deployment.spi.DeploymentAdapter.Action.APPLY))
+            throw new IllegalArgumentException("DEPLOYMENT_ACTION_UNSUPPORTED: this adapter does not support apply");
+        var available = adapter.availability(prepared.inputs().environment().target().deploymentTarget());
+        if (!available.available()) throw new IllegalArgumentException("DEPLOYMENT_EXECUTION_UNAVAILABLE: " + available.message());
+        synchronized (this) {
+            PreparedEmitPlan current = prepareEmitPlan(tenant, assembly, session, request.environment(), Optional.ofNullable(request.deploymentPolicy()));
+            if (current.refusal() != null || !prepared.cacheKey().equals(current.cacheKey()))
+                throw new IllegalArgumentException("DEPLOYMENT_STALE: inputs changed while checking execution prerequisites");
+            return deploymentOperations.submit(normalizeTenant(tenant), request.environment(), request.operationId(),
+                    request.contractHash(), request.environmentHash(), work -> {
+                        final String[] failure = {null};
+                        StudioEmitPlanRunner.Outcome outcome = emitPlanRunner.run(prepared.inputs(), deploymentRuntimeInputs, work, (directory, target) -> {
+                            try {
+                                boolean identity = prepared.inputs().signed().contract().childContracts().stream()
+                                        .anyMatch(child -> child.binding() != null && "identity-context".equals(child.binding().providerCapability()));
+                                StudioPrivateFiles.write(directory.resolve("functional-context.json"), StudioJson.mapper().writeValueAsBytes(Map.of("identity", identity)), false);
+                            } catch (java.io.IOException invalid) { throw new IllegalStateException("Functional context could not be retained"); }
+                            StudioDeploymentOperations.retain(directory, target);
+                            var result = new com.unfurl.fabric.deploy.StudioDeploymentApply().apply(adapter,
+                                    request.operationId(), directory, target, normalizeTenant(tenant), request.environment(), deploymentSecrets);
+                            if (result instanceof com.unfurl.deploy.spi.ApplyResult.Failed refused) failure[0] = refused.detail();
+                        });
+                        return outcome.absentReason() == null ? failure[0] : outcome.absentReason().code() + ": deployment realization refused";
+                    });
+        }
+    }
+
+    /** Repository facade: authorizes tenant scope before retaining a content-addressed non-secret runtime archive. */
+    public String storeDeploymentRuntimeInput(String tenant, byte[] archive) throws IOException {
+        return deploymentRuntimeInputs.store(normalizeTenant(tenant), archive);
+    }
+
+    /** Command DTO: lifecycle actions pin a retained deployment and its exact environment identity. */
+    public record DeploymentActionRequest(String sourceDeploymentId, String environmentHash, String operationId, String action) {}
+
+    /** Facade: executes only advertised operations against verified retained inputs without recompilation or retargeting. */
+    public Object deploymentAction(String tenant, String environment, DeploymentActionRequest request) {
+        tenant = normalizeTenant(tenant);
+        if (request == null) throw new IllegalArgumentException("Deployment lifecycle request required");
+        var action = com.unfurl.deployment.spi.DeploymentAdapter.Action.valueOf(request.action());
+        if (action == com.unfurl.deployment.spi.DeploymentAdapter.Action.APPLY) throw new IllegalArgumentException("Use the signed session deployment route for APPLY");
+        var source = deploymentOperations.source(tenant, environment, request.sourceDeploymentId());
+        var current = environments.find(tenant, environment).orElseThrow(() -> new IllegalArgumentException("Unknown environment"));
+        if (!current.contentSha256().equals(request.environmentHash()) || !source.operation().environmentHash().equals(request.environmentHash()))
+            throw new IllegalArgumentException("DEPLOYMENT_STALE: source and current environment must match");
+        var target = source.plan().target();
+        var adapter = deploymentWorkers.select(deploymentAdapterRegistry.get().require(target.kind()), tenant, environment, target);
+        if (!adapter.descriptor().actions().contains(action)) throw new IllegalArgumentException("Deployment action is unavailable for this target");
+        if (!adapter.availability(target).available()) throw new IllegalArgumentException("Execution worker is unavailable");
+        return deploymentOperations.submit(tenant, environment, request.operationId(), source.operation().contractHash(), request.environmentHash(),
+                action.name(), request.sourceDeploymentId(), work -> {
+                    Path directory = StudioDeploymentOperations.copy(source, work);
+                    var result = com.unfurl.fabric.deploy.StudioDeploymentApply.execute(adapter, request.operationId(), action, directory, target);
+                    return result instanceof com.unfurl.deploy.spi.ApplyResult.Failed failed ? failed.detail() : null;
+                });
+    }
+
+    /** HTTP testing command pins a successful deployment and its declarative workload independently of any draft compile. */
+    public record FunctionalTestRequest(String operationId, String sourceDeploymentId, String environmentHash,
+            boolean acknowledgeEffects, com.unfurl.deployment.spi.FunctionalTestRunner.Suite suite) {}
+
+    /** Discovery Facade: endpoints are worker-owned aliases, never browser-selected origins or credentials. */
+    public Object functionalTestCapabilities(String tenant, String environment) {
+        tenant = normalizeTenant(tenant);
+        var current = environments.find(tenant, environment).orElseThrow(() -> new IllegalArgumentException("Unknown environment"));
+        try {
+            return deploymentWorkers.functionalWorker(current.target().deploymentTarget()).functionalCapabilities(
+                    new com.unfurl.deployment.spi.DeploymentWorker.Environment(tenant, environment), current.target().deploymentTarget());
+        } catch (IllegalArgumentException unavailable) {
+            return new com.unfurl.deployment.spi.FunctionalTestRunner.Capabilities(false,
+                    "An installed and authorized execution worker with test service bindings is required", "http-functional/1", List.of());
+        }
+    }
+
+    /** Command Facade: reuses retained inputs, environment serialization and authenticated destination journaling; never runs in Studio. */
+    public Object runFunctionalTests(String tenant, String environment, FunctionalTestRequest request) {
+        tenant = normalizeTenant(tenant);
+        if (request == null || request.suite() == null || !request.acknowledgeEffects())
+            throw new IllegalArgumentException("A test suite and explicit request-effects acknowledgment are required");
+        var source = deploymentOperations.source(tenant, environment, request.sourceDeploymentId());
+        var latest = deploymentOperations.list(tenant, environment).stream()
+                .filter(op -> op.action().equals("APPLY") && op.status().equals("SUCCEEDED")).findFirst();
+        if (!source.operation().status().equals("SUCCEEDED") || latest.isEmpty() || !latest.get().id().equals(source.operation().id()))
+            throw new IllegalArgumentException("Select the current successful deployment before testing");
+        var current = environments.find(tenant, environment).orElseThrow(() -> new IllegalArgumentException("Unknown environment"));
+        if (!current.contentSha256().equals(request.environmentHash()) || !source.operation().environmentHash().equals(request.environmentHash()))
+            throw new IllegalArgumentException("DEPLOYMENT_STALE: source and current environment must match");
+        if (!source.operation().observations().getOrDefault("test.baseline", "").matches("[a-f0-9]{64}"))
+            throw new IllegalArgumentException("Redeploy with workload observation enabled before running functional tests");
+        var target = source.plan().target();
+        var worker = deploymentWorkers.functionalWorker(target);
+        var scope = new com.unfurl.deployment.spi.DeploymentWorker.Environment(tenant, environment);
+        if (!worker.functionalCapabilities(scope, target).available()) throw new IllegalArgumentException("Functional testing is unavailable on the selected worker");
+        final byte[] workload;
+        try { workload = StudioJson.mapper().copy().configure(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true)
+                .configure(com.fasterxml.jackson.databind.MapperFeature.SORT_PROPERTIES_ALPHABETICALLY, true).writeValueAsBytes(request.suite()); }
+        catch (java.io.IOException invalid) { throw new IllegalArgumentException("Test suite could not be encoded"); }
+        if (workload.length > 65536) throw new IllegalArgumentException("Test suite exceeds 64 KiB");
+        String workloadHash = com.unfurl.fabric.deploy.DeploymentWorkspace.hash(workload);
+        return deploymentOperations.submit(tenant, environment, request.operationId(), source.operation().contractHash(), request.environmentHash(),
+                "FUNCTIONAL_TEST", source.operation().id(), workloadHash, work -> {
+                    Path directory = StudioDeploymentOperations.copy(source, work);
+                    try {
+                        StudioPrivateFiles.write(directory.resolve("functional-suite.json"), workload, false);
+                        var invocation = new com.unfurl.deployment.spi.DeploymentWorker.Invocation(scope, request.operationId(), target,
+                                com.unfurl.fabric.deploy.DeploymentWorkspace.digest(directory), com.unfurl.deployment.spi.DeploymentAdapter.Action.FUNCTIONAL_TEST);
+                        StudioPrivateFiles.write(work.resolve("worker-dispatch.json"), StudioJson.mapper().writeValueAsBytes(Map.of("fingerprint",
+                                com.unfurl.fabric.deploy.DeploymentWorkspace.invocationIdentity(invocation))), false);
+                        var result = worker.execute(invocation);
+                        StudioPrivateFiles.write(work.resolve("deployment-observation.json"), StudioJson.mapper().writeValueAsBytes(result.resources()), true);
+                        return result.successful() ? null : "Functional assertions did not pass; inspect test results";
+                    } catch (Exception failure) { throw new IllegalStateException("Functional execution outcome is uncertain; do not replay requests automatically"); }
+                });
+    }
+
+    /** Cancellation requests are scoped and durable; already completed request effects remain the application's responsibility. */
+    public Object cancelFunctionalTests(String tenant, String environment, String id) {
+        environments.find(normalizeTenant(tenant), environment).orElseThrow(() -> new IllegalArgumentException("Unknown environment"));
+        deploymentOperations.cancelTest(normalizeTenant(tenant), environment, id);
+        return Map.of("requested", true, "message", "Cancellation requested; the current request may complete");
+    }
 
     /**
      * Optional DCP authoring proposer. When Fabric is configured with a DCP transport to
@@ -209,6 +391,11 @@ public final class StudioCatalogService {
         this.companionStore = StudioCompanionStore.forState(store);
         this.compiledStore = StudioCompiledContractStore.forState(store);
         this.compiledReader = new StudioCompiledContractReader(compiledStore);
+        this.signingKeys = new FileStudioSigningKeys(store);
+        this.deploymentSecrets = new FileStudioDeploymentSecrets(store);
+        this.deploymentOperations = new StudioDeploymentOperations(store);
+        this.deploymentRuntimeInputs = new FileDeploymentRuntimeInputs(store);
+        this.deploymentWorkers = com.unfurl.fabric.deploy.StudioDeploymentWorkers.configured(store == null ? null : store.path().toAbsolutePath().getParent());
         if (store != null) {
             StudioStateStore.State state = store.load();
             state.entriesByTenant().forEach((tenant, entries) ->
@@ -2346,12 +2533,13 @@ public final class StudioCatalogService {
         // draft and remove those components (LLD-fabric-studio-api, Tenant Catalog and Assets).
         DraftEntries draft = draftEntries(session);
         List<String> warnings = new ArrayList<>();
-        if (draft.present().isEmpty() && draft.missing().isEmpty()) {
+        if (draft.present().isEmpty() && draft.missing().isEmpty() && draft.drifted().isEmpty()) {
             warnings.add("draft session contains no selected catalog components");
         }
         for (String missing : draft.missing()) {
             warnings.add(missingEntryWarning(session.tenantId(), missing));
         }
+        for (String drifted : draft.drifted()) warnings.add(driftWarning(drifted));
         return dynamicDcpProjectionForEntries(session.tenantId(), session.assemblyId(), draft.present(), warnings);
     }
 
@@ -3657,6 +3845,134 @@ public final class StudioCatalogService {
         return state;
     }
 
+    /** Query: tenant-approved releases, verified with host-pinned keys; no filesystem paths escape to Studio. */
+    public synchronized List<StudioPublishedAssemblies.Release> publishedAssemblies(String tenantId) throws IOException {
+        TrustKeys trust = trustKeys();
+        // An unconfigured picker is empty even when this Studio has no signing/trust setup yet.
+        if (System.getProperty("unfurl.studio.publishedAssemblies",
+                System.getenv().getOrDefault("UNFURL_STUDIO_PUBLISHED_ASSEMBLIES", "[]")).trim().equals("[]")) return List.of();
+        if (trust.problem() != null) throw new IllegalArgumentException(trust.problem().code() + ": " + trust.problem().message());
+        return new StudioPublishedAssemblies().list(normalizeTenant(tenantId), trust.keys());
+    }
+
+    /** Query: persisted source and immutable release provenance for the current draft, without runtime configuration. */
+    public synchronized Map<String, Object> releaseOrigin(String tenantId, String assemblyId) {
+        String tenant = normalizeTenant(tenantId);
+        var summary = assembliesByTenant.getOrDefault(tenant, Map.of()).get(normalizeAssembly(assemblyId));
+        if (summary == null || summary.currentSessionId().isBlank()) return Map.of();
+        return forkOrigin(draftSession(tenant, assemblyId, summary.currentSessionId()));
+    }
+
+    /** Projector: internal revision-zero provenance event survives all ordinary edits and persisted session copies. */
+    private Map<String, Object> forkOrigin(StudioDraftSession session) {
+        return session.intentLog().stream().filter(event -> "FORK_RELEASE".equals(event.type()))
+                .findFirst().map(StudioIntentRecord::payload).orElse(Map.of());
+    }
+
+    /**
+     * Unit of Work: verifies an approved release, stages admitted pinned jars, and commits a new unsigned editable draft.
+     * Existing assemblies and conflicting tenant coordinates are refused. Persistence failure restores every changed
+     * metadata map; orphaned content-addressed jar bytes are never reachable as an admitted component.
+     */
+    public synchronized StudioCreateDraftCompositionResponse forkPublishedAssembly(String tenantId, String assemblyId,
+            StudioPublishedAssemblies.ForkRequest request) throws IOException {
+        String tenant = normalizeTenant(tenantId);
+        if (assemblyId == null || !assemblyId.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}"))
+            throw new IllegalArgumentException("ASSEMBLY_ID_INVALID: a new path-safe assembly id is required");
+        if (request == null || request.releaseId() == null) throw new IllegalArgumentException("RELEASE_REQUIRED");
+        String assembly = normalizeAssembly(assemblyId);
+        if (assembliesByTenant.getOrDefault(tenant, Map.of()).containsKey(assembly)
+                || sessionsByTenant.getOrDefault(tenant, Map.of()).values().stream().anyMatch(item -> assembly.equals(item.assemblyId())))
+            throw new IllegalArgumentException("ASSEMBLY_EXISTS: choose a new destination assembly id");
+        TrustKeys trust = trustKeys();
+        if (trust.problem() != null) throw new IllegalArgumentException(trust.problem().code() + ": " + trust.problem().message());
+        var release = new StudioPublishedAssemblies().read(tenant, request.releaseId(), trust.keys());
+        Map<String, byte[]> payloads = release.files();
+        String needsYaml = new String(payloads.get("source/profiles/" + release.index().profile() + ".yaml"), StandardCharsets.UTF_8);
+        new NeedsCodec().parse(needsYaml.getBytes(StandardCharsets.UTF_8));
+        List<StudioVisualCatalogEntry> previousEntries = entriesByTenant.get(tenant);
+        Map<String, CatalogEntry> previousRuntime = catalogEntriesByTenant.get(tenant);
+        Map<String, StudioAssemblySummary> previousAssemblies = assembliesByTenant.get(tenant);
+        Map<String, StudioDraftSession> previousSessions = sessionsByTenant.get(tenant);
+        List<StudioVisualCatalogEntry> entries = new ArrayList<>(previousEntries == null ? catalogEntries(tenant) : previousEntries);
+        Map<String, CatalogEntry> runtime = new LinkedHashMap<>(previousRuntime == null ? Map.of() : previousRuntime);
+        Map<String, String> pins = new LinkedHashMap<>();
+        for (var payload : payloads.entrySet()) {
+            if (!payload.getKey().startsWith("artifacts/")) continue;
+            String filename = payload.getKey().substring("artifacts/".length());
+            var validation = claimAdmissionValidator.validate(new StudioComponentArtifactDraft(filename, "", "",
+                    java.util.Base64.getEncoder().encodeToString(payload.getValue())));
+            if (!validation.verified() || validation.companion())
+                throw new IllegalArgumentException("RELEASE_ARTIFACT_INVALID: " + filename + " " + diagnosticMessages(validation.diagnostics()));
+            Path stored = companionStore.store(tenant, validation.artifactBytes());
+            CatalogEntry admitted = catalogEntryFromManifest(validation.claimYaml(), validation.artifactSha(), stored);
+            for (StudioVisualCatalogEntry existing : entries) {
+                CatalogEntry old = catalogEntryForVisual(tenant, existing);
+                if ((old.artifact().coordinates().equals(admitted.artifact().coordinates())
+                        || (old.claimDescriptor().claim().identity().uri().equals(admitted.claimDescriptor().claim().identity().uri())
+                        && old.claimDescriptor().claim().identity().version().equals(admitted.claimDescriptor().claim().identity().version())))
+                        && !old.artifact().sha256().equals(admitted.artifact().sha256()))
+                    throw new IllegalArgumentException("RELEASE_ARTIFACT_CONFLICT: " + admitted.artifact().coordinates());
+            }
+            String claimHash = "sha256:" + new com.unfurl.fabric.catalog.CatalogManifestCodec().computeClaimHash(validation.claim());
+            Optional<StudioVisualCatalogEntry> identical = entries.stream().filter(item ->
+                    item.artifactSha256().equals(validation.artifactSha()) && item.claimHash().equals(claimHash)).findFirst();
+            if (identical.isPresent()) {
+                String id = identical.get().catalogEntryId();
+                runtime.put(id, admitted);
+                pins.put(id, identical.get().artifactSha256());
+                continue;
+            }
+            String id = "uploaded:release-" + filename;
+            var visual = packageVisualAssets.decorate(List.of(admittedVisualEntry(id, admitted, claimHash,
+                    validation.artifactSha(), validation.claimYaml())), assetRoot).get(0);
+            entries.removeIf(item -> item.catalogEntryId().equals(id));
+            entries.add(visual);
+            runtime.put(id, admitted);
+            pins.put(id, visual.artifactSha256());
+        }
+        if (pins.isEmpty()) throw new IllegalArgumentException("RELEASE_EMPTY: no selected component artifacts");
+        // A release cannot silently depend on companion jars that Studio does not possess.
+        for (String id : pins.keySet()) {
+            try { runtime.put(id, withTenantCompanions(tenant, runtime.get(id))); }
+            catch (CompanionMissingException missing) { throw new IllegalArgumentException(missing.getMessage(), missing); }
+        }
+
+        Instant now = Instant.now();
+        Map<String, Object> origin = new LinkedHashMap<>();
+        origin.put("releaseId", request.releaseId()); origin.put("uri", release.index().uri());
+        origin.put("version", release.index().releaseVersion()); origin.put("manifestHash", release.manifestHash());
+        origin.put("family", release.index().family()); origin.put("profile", release.index().profile());
+        origin.put("definitionYaml", new String(payloads.get("source/definition.yaml"), StandardCharsets.UTF_8));
+        origin.put("needsYaml", needsYaml); origin.put("artifactPins", pins);
+        List<StudioIntentRecord> intents = new ArrayList<>();
+        intents.add(new StudioIntentRecord(0, "release-fork", "FORK_RELEASE", origin, now));
+        long revision = 0;
+        for (String id : pins.keySet()) intents.add(new StudioIntentRecord(++revision, "release-fork", "ADD_COMPONENT",
+                Map.of("catalogEntryId", id), now));
+        String sessionId = "studio-session-" + UUID.randomUUID();
+        String title = request.displayName() == null || request.displayName().isBlank() ? assembly : request.displayName().trim();
+        StudioDraftSession session = new StudioDraftSession(tenant, assembly, sessionId, response(entries).catalogHash(),
+                "DYNAMIC", "", "", "", revision, List.of(), List.of(), intents, "", title, "DRAFT", "OPEN", now, now, now, List.of());
+        Map<String, StudioAssemblySummary> assemblies = new LinkedHashMap<>(previousAssemblies == null ? Map.of() : previousAssemblies);
+        assemblies.put(assembly, new StudioAssemblySummary(tenant, assembly, title, "", "", "", "", Math.toIntExact(revision), sessionId));
+        Map<String, StudioDraftSession> sessions = new LinkedHashMap<>(previousSessions == null ? Map.of() : previousSessions);
+        sessions.put(sessionKey(assembly, sessionId), session);
+        try {
+            entriesByTenant.put(tenant, List.copyOf(entries));
+            catalogEntriesByTenant.put(tenant, new ConcurrentHashMap<>(runtime));
+            assembliesByTenant.put(tenant, new ConcurrentHashMap<>(assemblies));
+            sessionsByTenant.put(tenant, new ConcurrentHashMap<>(sessions));
+            persist();
+        } catch (RuntimeException failure) {
+            restore(entriesByTenant, tenant, previousEntries); restore(catalogEntriesByTenant, tenant, previousRuntime);
+            restore(assembliesByTenant, tenant, previousAssemblies); restore(sessionsByTenant, tenant, previousSessions);
+            throw failure;
+        }
+        publishSessionEvent(session);
+        return new StudioCreateDraftCompositionResponse(session);
+    }
+
     public synchronized StudioCreateDraftCompositionResponse createDraftSession(
             String tenantId,
             String assemblyId,
@@ -3958,7 +4274,7 @@ public final class StudioCatalogService {
         byte[] signedEnvelopeBytes = null;
         Optional<FabricContractSigner> compileSigner = Optional.empty();
         if (request != null && request.sign()) {
-            compileSigner = studioSigner();
+            compileSigner = studioSigner(session.tenantId());
             SignedArtifact signedRoot = signRootContract(compiled.contract().contract(), compileSigner);
             if (signedRoot.invalid() != null) {
                 warnings.add(signedRoot.invalid().details());
@@ -4212,7 +4528,7 @@ public final class StudioCatalogService {
             return verifyResponse(session, unverified(StudioAbsentReason.NOT_SIGNED, "the compile at revision "
                     + record.revision() + " was not signed; compile with signing to verify it", provenance, historical));
         }
-        TrustKeys trust = trustKeys();
+        TrustKeys trust = trustKeys(session.tenantId());
         if (trust.problem() != null) {
             return verifyResponse(session, unverified(trust.problem().code(), trust.problem().message(), provenance, historical));
         }
@@ -4260,6 +4576,52 @@ public final class StudioCatalogService {
         }
     }
 
+    /** Strategy: explicit host trust wins; otherwise verification reads the tenant's separately approved public key. */
+    private TrustKeys trustKeys(String tenant) {
+        if (!configValue("unfurl.studio.trust.keysDir", "UNFURL_STUDIO_TRUST_KEYS_DIR").isBlank()) return trustKeys();
+        Path approved = signingKeys.trustDirectory(tenant);
+        if (approved == null) return trustKeys();
+        return new TrustKeys(approved, new TrustKeyDirectoryLoader().load(approved), null);
+    }
+
+    /** Query: public signing identity only; configured operator keys remain outside tenant administration. */
+    public synchronized StudioSigningKeys.Status signingKey(String tenantId) {
+        String tenant = normalizeTenant(tenantId);
+        if (!operatorSigningConfigured()) {
+            StudioSigningKeys.Status status = signingKeys.status(tenant);
+            boolean hostTrust = !configValue("unfurl.studio.trust.keysDir", "UNFURL_STUDIO_TRUST_KEYS_DIR").isBlank();
+            return new StudioSigningKeys.Status(status.configured(), status.source(), status.fingerprint(),
+                    status.publicKeyPem(), !hostTrust && status.trusted(), hostTrust);
+        }
+        FabricContractSigner signer = studioSigner(tenant).orElseThrow();
+        try {
+            String publicPem = Files.readString(configPath("unfurl.studio.signing.publicKey", "UNFURL_STUDIO_SIGNING_PUBLIC_KEY"));
+            return new StudioSigningKeys.Status(true, "OPERATOR", signer.keyFingerprint(), publicPem, false, true);
+        } catch (IOException ex) {
+            throw new IllegalStateException("SIGNING_KEY_UNAVAILABLE: operator public key cannot be read");
+        }
+    }
+
+    /** Command: generates once within the addressed tenant; never replaces a host-managed identity. */
+    public synchronized StudioSigningKeys.Status generateSigningKey(String tenantId) {
+        if (operatorSigningConfigured()) throw new IllegalArgumentException("SIGNING_OPERATOR_MANAGED: signing keys are configured by the operator");
+        signingKeys.generate(normalizeTenant(tenantId));
+        return signingKey(tenantId);
+    }
+
+    /** Command: approves the displayed tenant public fingerprint independently of key generation. */
+    public synchronized StudioSigningKeys.Status trustSigningKey(String tenantId, String fingerprint) {
+        if (operatorSigningConfigured() || !configValue("unfurl.studio.trust.keysDir", "UNFURL_STUDIO_TRUST_KEYS_DIR").isBlank())
+            throw new IllegalArgumentException("SIGNING_OPERATOR_MANAGED: ask the operator to approve this public key in the configured trust directory");
+        return signingKeys.trust(normalizeTenant(tenantId), fingerprint);
+    }
+
+    /** Detects either operator setting, so an incomplete host setup cannot be silently replaced by a tenant key. */
+    private boolean operatorSigningConfigured() {
+        return !configValue("unfurl.studio.signing.privateKey", "UNFURL_STUDIO_SIGNING_PRIVATE_KEY").isBlank()
+                || !configValue("unfurl.studio.signing.publicKey", "UNFURL_STUDIO_SIGNING_PUBLIC_KEY").isBlank();
+    }
+
     /**
      * Dependency injection seam: the emit-plan preview uses exactly these emitters instead of discovering the installed
      * ones, so a test can pin the real backend for a target kind when its classpath also registers stand-ins.
@@ -4268,6 +4630,7 @@ public final class StudioCatalogService {
      */
     void useEmitters(com.unfurl.deploy.core.EmitterBootstrap bootstrap) {
         this.emitPlanRunner = new StudioEmitPlanRunner(com.unfurl.fabric.runtime.RuntimeBindingSetGenerator::new, () -> bootstrap);
+        this.deploymentAdapterRegistry = bootstrap::deploymentAdapters;
     }
 
     /** A cached preview and the key it was answered for: the record's contract hash and the environment's revision. */
@@ -4322,7 +4685,7 @@ public final class StudioCatalogService {
             if (cached != null && cached.key().equals(prepared.cacheKey())) {
                 return cached.response();
             }
-            StudioEmitPlanPreview response = emitPlanResponse(prepared, emitPlanRunner.run(prepared.inputs()));
+            StudioEmitPlanPreview response = emitPlanResponse(prepared, emitPlanRunner.run(prepared.inputs(), deploymentRuntimeInputs, null, (directory, target) -> {}));
             // Only an available answer is kept: a refusal can come from an input outside Studio state (a missing
             // operator folder, an untrusted key), and answering again shows its repair at once (LLD, Cache).
             if (response.available()) {
@@ -4370,11 +4733,11 @@ public final class StudioCatalogService {
             return refuse.apply(new StudioAbsentReason(StudioAbsentReason.NOT_SIGNED, "the compile at revision "
                     + record.revision() + " was not signed; an emit needs a signed contract, so compile with signing"));
         }
-        TrustKeys trust = trustKeys();
+        TrustKeys trust = trustKeys(tenant);
         if (trust.problem() != null) {
             return refuse.apply(trust.problem());
         }
-        Optional<FabricContractSigner> signer = studioSigner();
+        Optional<FabricContractSigner> signer = studioSigner(tenant);
         if (signer.isEmpty()) {
             return refuse.apply(new StudioAbsentReason("SIGNING_KEY_REQUIRED",
                     "the DCP runtime bundle is signed with Studio's signing key, and none is configured"));
@@ -4408,16 +4771,17 @@ public final class StudioCatalogService {
                         hostedCatalogJars, pinnedJars, compiled.providerNodes()),
                 // Content, not revision: a deleted and re-created environment reuses revisions; and the files the run
                 // reads from outside Studio state, so an edited or repaired one renders again (LLD, Cache).
-                record.contractHash() + "|" + env.name() + "|" + env.contentSha256() + "|" + externalInputs(trust, env));
+                record.contractHash() + "|" + env.name() + "|" + env.contentSha256() + "|" + externalInputs(tenant, trust, env));
     }
 
     /**
      * The fingerprint of the files a preview reads from outside Studio state: the trust-key folder, Studio's signing key
      * files, and each operator path the environment's target options name ({@link StudioPathFingerprint}).
      */
-    private String externalInputs(TrustKeys trust, StudioDeploymentEnvironment environment) {
+    private String externalInputs(String tenant, TrustKeys trust, StudioDeploymentEnvironment environment) {
         Map<String, Path> paths = new LinkedHashMap<>();
         paths.put("trustKeys", trust.dir());
+        paths.put("tenantSigningKey", signingKeys.keyPath(tenant));
         paths.put("signingPrivateKey", configPath("unfurl.studio.signing.privateKey", "UNFURL_STUDIO_SIGNING_PRIVATE_KEY"));
         paths.put("signingPublicKey", configPath("unfurl.studio.signing.publicKey", "UNFURL_STUDIO_SIGNING_PUBLIC_KEY"));
         environment.target().options().forEach((key, value) -> {
@@ -4516,13 +4880,39 @@ public final class StudioCatalogService {
                 .orElseThrow(() -> new StudioDeploymentEnvironments.Unknown(name));
     }
 
+    /** Query: availability metadata only for a saved local Compose environment. */
+    public synchronized StudioDeploymentSecrets.Status deploymentSecretStatus(String tenantId, String environment) {
+        requireSecretEnvironment(tenantId, environment);
+        return deploymentSecrets.status(normalizeTenant(tenantId), environment);
+    }
+
+    /** Command: accepts plaintext only at the provisioning boundary and returns names/revision, never its value. */
+    public synchronized StudioDeploymentSecrets.Status saveDeploymentSecret(String tenantId, String environment,
+            String name, String expectedRevision, char[] value) {
+        requireSecretEnvironment(tenantId, environment);
+        return deploymentSecrets.put(normalizeTenant(tenantId), environment, name, expectedRevision, value);
+    }
+
+    /** Command: explicitly removes a scoped value under optimistic concurrency. */
+    public synchronized StudioDeploymentSecrets.Status removeDeploymentSecret(String tenantId, String environment,
+            String name, String expectedRevision) {
+        requireSecretEnvironment(tenantId, environment);
+        return deploymentSecrets.remove(normalizeTenant(tenantId), environment, name, expectedRevision);
+    }
+
+    /** Strategy guard: external target secret stores belong to their operator/target adapter, never a local imitation. */
+    private void requireSecretEnvironment(String tenantId, String name) {
+        if (!"local-compose".equals(deploymentEnvironment(tenantId, name).target().kind()))
+            throw new IllegalArgumentException("SECRET_TARGET_UNSUPPORTED: this target's secrets are managed by its operator");
+    }
+
     /**
      * Command: creates or replaces a deployment environment, revision-checked, after the save-time check.
      *
      * @throws StudioDeploymentEnvironments.Conflict when the expected revision is not the stored one.
      * @throws StudioDeploymentEnvironments.Invalid  listing every problem of the content.
      */
-    public StudioDeploymentEnvironment saveDeploymentEnvironment(String tenantId, String name,
+    public synchronized StudioDeploymentEnvironment saveDeploymentEnvironment(String tenantId, String name,
                                                                  StudioDeploymentEnvironmentRequest request) {
         return environments.save(normalizeTenant(tenantId), name, request);
     }
@@ -4533,7 +4923,7 @@ public final class StudioCatalogService {
      * @throws StudioDeploymentEnvironments.Unknown  when there is none with that name.
      * @throws StudioDeploymentEnvironments.Conflict when the expected revision is not the stored one.
      */
-    public void deleteDeploymentEnvironment(String tenantId, String name, long expectedRevision) {
+    public synchronized void deleteDeploymentEnvironment(String tenantId, String name, long expectedRevision) {
         environments.delete(normalizeTenant(tenantId), name, expectedRevision);
     }
 
@@ -4863,6 +5253,8 @@ public final class StudioCatalogService {
                 return need;
             }
         }
+        Object forkNeeds = forkOrigin(session).get("needsYaml");
+        if (forkNeeds instanceof String yaml && !yaml.isBlank()) return new NeedsCodec().parse(yaml.getBytes(StandardCharsets.UTF_8));
         return Need.ofRequiredCapabilities();
     }
 
@@ -4872,12 +5264,12 @@ public final class StudioCatalogService {
      * current candidate pointer.
      */
     private CandidateBuild candidateForSession(StudioDraftSession session, Need need) {
-        List<StudioVisualCatalogEntry> selectedVisuals;
-        try {
-            selectedVisuals = selectedVisualEntriesForSession(session);
-        } catch (IllegalArgumentException ex) {
-            return CandidateBuild.invalid(new InvalidDraft("CATALOG_ENTRY_NOT_FOUND", ex.getMessage()));
-        }
+        DraftEntries draft = draftEntries(session);
+        if (!draft.drifted().isEmpty()) return CandidateBuild.invalid(
+                new InvalidDraft("RELEASE_ARTIFACT_DRIFT", driftWarning(draft.drifted().get(0))));
+        if (!draft.missing().isEmpty()) return CandidateBuild.invalid(
+                new InvalidDraft("CATALOG_ENTRY_NOT_FOUND", missingEntryWarning(session.tenantId(), draft.missing().get(0))));
+        List<StudioVisualCatalogEntry> selectedVisuals = draft.present();
         if (selectedVisuals.isEmpty()) {
             return CandidateBuild.invalid(new InvalidDraft("EMPTY_DRAFT", "draft contains no components"));
         }
@@ -4916,18 +5308,6 @@ public final class StudioCatalogService {
     }
 
     /**
-     * Adapter: grounds the replayed draft inventory in the tenant catalog so
-     * projection, deployment resolution, and compile share one source of truth.
-     */
-    private List<StudioVisualCatalogEntry> selectedVisualEntriesForSession(StudioDraftSession session) {
-        DraftEntries draft = draftEntries(session);
-        if (!draft.missing().isEmpty()) {
-            throw new IllegalArgumentException(missingEntryWarning(session.tenantId(), draft.missing().get(0)));
-        }
-        return draft.present();
-    }
-
-    /**
      * Replays a draft's membership against the tenant catalog: the entries the catalog has, in draft order, and the ids
      * of those it no longer has (removed, or never a real entry). Resolution and compile refuse a draft with missing
      * entries; the projection draws the rest and names them.
@@ -4938,19 +5318,50 @@ public final class StudioCatalogService {
         catalog.forEach(entry -> byId.put(entry.catalogEntryId(), entry));
         List<StudioVisualCatalogEntry> present = new ArrayList<>();
         List<String> missing = new ArrayList<>();
+        List<String> drifted = new ArrayList<>();
+        Map<String, Object> pins = effectiveReleasePins(session);
         for (String entryId : selectedCatalogEntryIds(session)) {
             StudioVisualCatalogEntry visual = byId.get(entryId);
             if (visual == null) {
                 if (!missing.contains(entryId)) missing.add(entryId);
             } else {
+                // Drift blocks execution, but must not prevent projection or explicit remove/replace recovery.
+                if (pins.containsKey(entryId) && !java.util.Objects.equals(pins.get(entryId), visual.artifactSha256())) {
+                    drifted.add(entryId);
+                    continue;
+                }
                 present.add(visual);
             }
         }
-        return new DraftEntries(List.copyOf(present), List.copyOf(missing));
+        return new DraftEntries(List.copyOf(present), List.copyOf(missing), List.copyOf(drifted));
     }
 
     /** A draft's components replayed against the catalog: those it has, and the ids of those it no longer has. */
-    private record DraftEntries(List<StudioVisualCatalogEntry> present, List<String> missing) {
+    private record DraftEntries(List<StudioVisualCatalogEntry> present, List<String> missing, List<String> drifted) {
+    }
+
+    /** Projector: retire effective pins on accepted edits without rewriting immutable release provenance. */
+    private Map<String, Object> effectiveReleasePins(StudioDraftSession session) {
+        Map<String, Object> pins = new LinkedHashMap<>();
+        Object original = forkOrigin(session).get("artifactPins");
+        if (original instanceof Map<?, ?> values) values.forEach((key, value) -> pins.put(String.valueOf(key), value));
+        for (StudioIntentRecord event : session.intentLog()) {
+            String id = "";
+            if ("REMOVE_COMPONENT".equals(event.type())) {
+                id = stringValue(event.payload().get("catalogEntryId"), "");
+                if (id.isBlank()) id = catalogEntryIdFromComponentId(stringValue(event.payload().get("componentId"), ""));
+            } else if ("REPLACE_COMPONENT".equals(event.type())) {
+                id = stringValue(event.payload().get("oldCatalogEntryId"), "");
+                if (id.isBlank()) id = catalogEntryIdFromComponentId(stringValue(event.payload().get("oldComponentId"), ""));
+            }
+            pins.remove(id);
+        }
+        return pins;
+    }
+
+    /** Diagnostic: identifies the released member to remove/replace while the rest of the graph remains drawable. */
+    private static String driftWarning(String entryId) {
+        return "RELEASE_ARTIFACT_DRIFT: " + entryId + " differs from its released artifact; remove or replace it to select the current bytes explicitly";
     }
 
     /**
@@ -5318,14 +5729,6 @@ public final class StudioCatalogService {
     }
 
     /**
-     * Signing adapter: signs a compiled contract only when Studio has an operator key pair
-     * configured via properties or environment variables.
-     */
-    private SignedArtifact signCompiledContract(CompiledContract contract) {
-        return signCompiledContract(contract, studioSigner());
-    }
-
-    /**
      * Signing adapter: freezes and signs the light root DCP contract as the primary
      * deployment handoff artifact.
      */
@@ -5378,11 +5781,14 @@ public final class StudioCatalogService {
      * Factory: loads the configured Studio signing key pair without hardcoding a key into
      * Fabric. Properties win over environment variables for local test control.
      */
-    private Optional<FabricContractSigner> studioSigner() {
+    private Optional<FabricContractSigner> studioSigner(String tenant) {
         String privateKey = configValue("unfurl.studio.signing.privateKey", "UNFURL_STUDIO_SIGNING_PRIVATE_KEY");
         String publicKey = configValue("unfurl.studio.signing.publicKey", "UNFURL_STUDIO_SIGNING_PUBLIC_KEY");
         if (privateKey.isBlank() || publicKey.isBlank()) {
-            return Optional.empty();
+            if (!privateKey.isBlank() || !publicKey.isBlank()) {
+                throw new IllegalArgumentException("SIGNING_KEY_REQUIRED: both operator signing keys must be configured");
+            }
+            return signingKeys.signer(tenant);
         }
         try {
             SigningKeyLoader.LoadedPrivateKey loadedPrivate = SigningKeyLoader.loadPrivateKey(Path.of(privateKey));

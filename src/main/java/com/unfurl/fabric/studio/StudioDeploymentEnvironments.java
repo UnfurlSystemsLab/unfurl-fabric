@@ -44,7 +44,7 @@ public final class StudioDeploymentEnvironments {
      * environment never names them (LLD-fabric-studio-api, Deployment Environments, Reserved options): the emitter would
      * otherwise read the operator's file while the preview reports what Studio generated.
      */
-    static final java.util.Set<String> RESERVED_OPTIONS = java.util.Set.of(
+    static final java.util.Set<String> RESERVED_OPTIONS = java.util.Set.of("deploymentInstance", "deploymentRevision",
             com.unfurl.fabric.deploy.EmitTargetInputs.CONTRACT,
             com.unfurl.fabric.deploy.EmitTargetInputs.PROFILE,
             com.unfurl.fabric.deploy.EmitTargetInputs.RUNTIME_BINDING,
@@ -210,6 +210,14 @@ public final class StudioDeploymentEnvironments {
     List<Problem> problems(String tenant, String name, StudioDeploymentEnvironment.Target target,
                            StudioDeploymentEnvironment.Bindings bindings) {
         List<Problem> problems = new ArrayList<>();
+        if (target != null) target.options().forEach((key, value) -> {
+            if (!key.startsWith("runtimeInput.")) return;
+            String input = key.substring("runtimeInput.".length());
+            if (!com.unfurl.fabric.deploy.EmitTargetInputs.isOperatorPathOption(input)
+                    || target.options().containsKey(input) || value == null || !value.matches("sha256:[a-f0-9]{64}"))
+                problems.add(new Problem("target.options." + key, "must bind one operator input to an immutable sha256 reference; generated inputs and conflicting paths are refused"));
+        });
+
         if (name == null || !NAME.matcher(name).matches()) {
             problems.add(new Problem("name", "'" + name + "' must match " + NAME.pattern()));
         }

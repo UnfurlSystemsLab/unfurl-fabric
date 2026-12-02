@@ -6,10 +6,13 @@ import com.unfurl.deploy.spi.EmitResult;
 
 import java.io.PrintStream;
 
+/** Command Facade: emits then applies through existing target backends, resolving Studio secrets only at single-target apply. */
 final class DeployCommand {
+    /** Validates target scope before side effects and preserves explicit apply/dry-run behavior for every target kind. */
     int run(String[] argv, PrintStream out) {
         CliArgs args = CliArgs.parse(argv);
         if (args.has("targets")) {
+            if (DeployCliSupport.usesStudioSecrets(args)) throw FabricCliException.usage("Studio secret scopes are supported for single-target apply only");
             DeployCliSupport.StitchOutcome outcome = DeployCliSupport.stitch(args);
             DeployCliSupport.printStitch(outcome, out);
             if (args.has("apply") || args.has("dry-run")) {
@@ -34,7 +37,7 @@ final class DeployCommand {
             return 0;
         }
 
-        ApplyResult result = DeployCliSupport.apply(outcome.outDir(), outcome.target(), args.has("dry-run"));
+        ApplyResult result = DeployCliSupport.apply(args, outcome.outDir(), outcome.target(), args.has("dry-run"));
         DeployCliSupport.printApply(result, out);
         return result instanceof ApplyResult.Ok ? 0 : 1;
     }
