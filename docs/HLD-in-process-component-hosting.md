@@ -151,6 +151,12 @@ external identity. All other child contracts keep the `HostOwnerMeta` consumer. 
 `RuntimeBindingValidator` already requires a binding's consumer instance to equal the contract's consumer party,
 runtime bindings follow automatically.
 
+Proposed (2026-12-08, with DCP HLD-C2 A.15 and the HLD-C §6.1 rule 7 amendment; not implemented): the host is written
+as consumer only for a root need of the composition. A contract satisfying a component's need keeps that component as
+consumer, and placement goes into the runtime binding's `provider_instance.host` instead. A hosted component's consumer
+must then be its host or a component placed on the same host; placement that splits them across hosts without a served
+binding fails as `HOST_PLACEMENT_INVALID`, naming both.
+
 ## 5. Pins in the child contract (DCP decision D1)  (implemented)
 
 Each hosted component's child contracts carry, beside today's `artifactCoordinates`, `artifactSha256` and
@@ -176,6 +182,9 @@ For a child contract whose provider is hosted, `fabric runtime-bindings` writes 
 - `deployment_kind: IN_PROCESS`, with no `base_url` and no `endpoint_ref`, because an in-process provider has no
   endpoint. The development `base_url` is never written for these.
 - `consumer_instance` names the host. `instance_name` is the host's component id slug instead of `flowfoundry-host`.
+  Proposed (2026-12-08, with DCP HLD-C §6.1's rule 7 amendment and section 4 above): `consumer_instance` names the
+  contract's consumer, the logical consumer, and the host is named separately in `provider_instance.host`. For a root
+  need the two are the same component, so those bindings do not change.
 - `credentials_ref` keeps the conventional `secret://<tenant>/provider-access/<instance>`.
 - `configuration` carries only the deployment layer of the component's configuration (below), never the packaged
   defaults, which the host reads from the pinned jar itself.
