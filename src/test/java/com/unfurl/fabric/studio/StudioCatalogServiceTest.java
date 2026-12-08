@@ -31,6 +31,7 @@ import java.security.spec.ECGenParameterSpec;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.ArrayList;
 import java.util.Map;
 import java.util.Set;
 import java.nio.charset.StandardCharsets;
@@ -583,6 +584,42 @@ class StudioCatalogServiceTest {
         assertThat(response.warnings()).contains(
                 "source file contents not supplied; inferred capabilities from file names only",
                 "no DCP capabilities could be inferred from supplied files; generated starter needs");
+    }
+
+    /** Exact artifact pins keep same-coordinate entries distinct, while identical-byte aliases all retain their own node facts. */
+    @Test void attributesDeploymentShapesToPinnedArtifactsAndAliases(@TempDir Path dir) throws Exception {
+        for (boolean reverse : List.of(false, true)) {
+            Path folder = Files.createDirectories(dir.resolve(Boolean.toString(reverse)));
+            var state = new StudioStateStore(folder.resolve("state.json"));
+            var service = new StudioCatalogService(state, null);
+            String flow = catalogManifestYaml("flow", "workflow.execute").replace("coordinates: com.unfurl:flow:1.0.0", "coordinates: com.unfurl:shared:1.0.0");
+            String foundry = catalogManifestYaml("foundry", "agent.run")
+                    .replace("coordinates: com.unfurl:foundry:1.0.0", "coordinates: com.unfurl:shared:1.0.0")
+                    .replace("supported_shapes: [IN_PROCESS_LIBRARY, CONTAINERIZED_SERVICE]", "supported_shapes: [IN_PROCESS_LIBRARY]");
+            var flowJar = jarDraft(folder, "flow.jar", flow);
+            var alias = new StudioComponentArtifactDraft("flow-alias.jar", "", "", flowJar.artifactBase64());
+            var admitted = service.admit("tenant-a", new StudioCatalogAdmissionRequest("assembly-flow", List.of(flowJar, alias, jarDraft(folder, "foundry.jar", foundry))));
+            assertThat(admitted.status()).as("%s", admitted.results()).isEqualTo("VERIFIED");
+            service.extractNeeds("tenant-a", "assembly-flow", new StudioNeedsExtractionRequest("test", List.of("workflow.yaml", "workload.agent.yaml"), "containerized-local"));
+            var created = flowfoundryDraftSession(service);
+            var ids = new ArrayList<>(List.of("uploaded:flow.jar", "uploaded:foundry.jar", "uploaded:flow-alias.jar"));
+            if (reverse) java.util.Collections.reverse(ids);
+            for (int index = 0; index < ids.size(); index++) addComponent(service, created.session(), ids.get(index), index);
+            var restored = new StudioCatalogService(state, null);
+            var response = restored.resolveDeployment(new StudioDeploymentResolveRequest(null, null, null, null, true, containerPolicy(),
+                    "tenant-a", "assembly-flow", created.session().sessionId(), "", ""));
+            assertThat(response.status()).as("%s: %s", response.reason(), response.details()).isEqualTo("RESOLVED");
+            assertThat(response.selections()).allSatisfy(selection -> assertThat(selection.componentId()).isEqualTo("com.unfurl:shared:1.0.0"));
+            assertThat(response.selections()).filteredOn(selection -> selection.capability().equals("workflow.execute"))
+                    .extracting(StudioDeploymentSelection::catalogEntryId).containsExactlyInAnyOrder("uploaded:flow.jar", "uploaded:flow-alias.jar");
+            assertThat(response.selections()).filteredOn(selection -> selection.capability().equals("workflow.execute"))
+                    .allSatisfy(selection -> assertThat(selection.deploymentShape()).isEqualTo(com.unfurl.deployment.domain.DeploymentShape.CONTAINERIZED_SERVICE));
+            assertThat(response.selections()).filteredOn(selection -> selection.capability().equals("agent.run"))
+                    .singleElement().satisfies(selection -> {
+                        assertThat(selection.catalogEntryId()).isEqualTo("uploaded:foundry.jar");
+                        assertThat(selection.deploymentShape()).isEqualTo(com.unfurl.deployment.domain.DeploymentShape.IN_PROCESS_LIBRARY);
+                    });
+        }
     }
 
     @Test

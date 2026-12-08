@@ -4211,14 +4211,7 @@ public final class StudioCatalogService {
                     build.invalid().reasons(),
                     List.of());
         }
-        StudioDeploymentResolveResponse response = deploymentService.resolveDeployment(build.candidate(), request);
-        // The resolver names a selection by artifact coordinates; Studio's projection names the draft's components by
-        // catalog entry, so each selection also says which entry it was resolved for (LLD-fabric-studio-api,
-        // Deployment Resolution).
-        Map<String, String> entryIds = build.catalogEntryIdsByCoordinates();
-        return response.withSelections(response.selections().stream()
-                .map(selection -> selection.withCatalogEntryId(entryIds.getOrDefault(selection.componentId(), "")))
-                .toList());
+        return deploymentService.resolveDeployment(build.candidate(), request, build.catalogEntryIdsByArtifact());
     }
 
     /**
@@ -5298,12 +5291,13 @@ public final class StudioCatalogService {
         }
         List<CatalogEntry> selected = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
-        Map<String, String> catalogEntryIdsByCoordinates = new LinkedHashMap<>();
+        Map<StudioDeploymentService.ArtifactIdentity, List<String>> catalogEntryIdsByArtifact = new LinkedHashMap<>();
         for (StudioVisualCatalogEntry visual : selectedVisuals) {
             try {
                 CatalogEntry entry = withTenantCompanions(session.tenantId(), catalogEntryForVisual(session.tenantId(), visual));
                 selected.add(entry);
-                catalogEntryIdsByCoordinates.putIfAbsent(entry.artifact().coordinates(), visual.catalogEntryId());
+                var identity = new StudioDeploymentService.ArtifactIdentity(entry.artifact().coordinates(), entry.artifact().sha256());
+                catalogEntryIdsByArtifact.computeIfAbsent(identity, ignored -> new ArrayList<>()).add(visual.catalogEntryId());
             } catch (CatalogEntryNotAdmittedException ex) {
                 return CandidateBuild.invalid(new InvalidDraft("CATALOG_ENTRY_NOT_ADMITTED", ex.getMessage()));
             } catch (CompanionMissingException ex) {
@@ -5327,7 +5321,7 @@ public final class StudioCatalogService {
                 dependencyBindings(selected),
                 List.<PlanningWarning>of(),
                 new Scorer().score(selected, need));
-        return CandidateBuild.valid(candidate, warnings, catalogEntryIdsByCoordinates);
+        return CandidateBuild.valid(candidate, warnings, catalogEntryIdsByArtifact);
     }
 
     /**
@@ -7287,18 +7281,19 @@ public final class StudioCatalogService {
             CompositionCandidate candidate,
             List<String> warnings,
             InvalidDraft invalid,
-            Map<String, String> catalogEntryIdsByCoordinates
+            Map<StudioDeploymentService.ArtifactIdentity, List<String>> catalogEntryIdsByArtifact
     ) {
         /**
          * Factory for valid candidate builds.
          *
-         * @param catalogEntryIdsByCoordinates each selected entry's artifact coordinates to the draft catalog entry it came
-         *        from, so answers keyed by coordinates can be placed on the draft's nodes.
+         * @param catalogEntryIdsByArtifact every selected draft alias for exact artifact coordinates and hash;
+         *        duplicate coordinates never overwrite or steal another artifact's deployment facts.
          */
         static CandidateBuild valid(CompositionCandidate candidate, List<String> warnings,
-                                    Map<String, String> catalogEntryIdsByCoordinates) {
+                                    Map<StudioDeploymentService.ArtifactIdentity, List<String>> catalogEntryIdsByArtifact) {
             return new CandidateBuild(candidate, warnings == null ? List.of() : List.copyOf(warnings), null,
-                    Map.copyOf(catalogEntryIdsByCoordinates));
+                    catalogEntryIdsByArtifact.entrySet().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                            Map.Entry::getKey, entry -> List.copyOf(entry.getValue()))));
         }
 
         /**
