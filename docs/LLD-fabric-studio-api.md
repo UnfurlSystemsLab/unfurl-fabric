@@ -727,6 +727,7 @@ Studio's client always sends the tenant and assembly of its scope.
 - So in session mode each selection also carries `catalogEntryId`: the draft's catalog entry it was resolved for.
   Studio places the shape on that entry's node.
 - Filesystem mode has no draft, and its selections carry an empty `catalogEntryId`.
+- Attribution uses the binding plan's exact artifact coordinates **and artifact SHA-256**, before converting it to the response DTO. Coordinates alone are not unique: separately admitted launchers/components can share them. Retain every selected catalog alias for the same pinned artifact, and project its resolved capability/shape to each alias; never use first-entry-wins or join by capability alone. A selected artifact without attribution is an invariant failure, not an empty or guessed catalog ID. The public componentId remains coordinates and filesystem behavior is unchanged.
 
 ## Deployment Environments [P2d]
 

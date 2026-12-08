@@ -28,11 +28,14 @@ import com.unfurl.substrate.api.BindingMode;
 
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
+/** Facade/Projector: resolves validated candidates through neutral deployment policy and preserves exact draft attribution in responses. */
 public final class StudioDeploymentService {
 
     /**
@@ -71,6 +74,15 @@ public final class StudioDeploymentService {
             CompositionCandidate candidate,
             StudioDeploymentResolveRequest request
     ) {
+        return resolveDeployment(candidate, request, Map.of());
+    }
+
+    /** Value object: artifact coordinates identify a package family; its hash identifies the exact admitted bytes. */
+    record ArtifactIdentity(String coordinates, String sha256) {}
+
+    /** Projector overload: preserves every selected catalog alias for each pinned artifact before response DTOs lose its hash. */
+    StudioDeploymentResolveResponse resolveDeployment(CompositionCandidate candidate, StudioDeploymentResolveRequest request,
+            Map<ArtifactIdentity, List<String>> catalogEntryIdsByArtifact) {
         if (candidate == null) {
             return StudioDeploymentResolveResponse.invalid(
                     "NO_MATCH",
@@ -88,7 +100,7 @@ public final class StudioDeploymentService {
             ResolverOutcome outcome = resolveOutcome(candidate, request == null ? null : request.deploymentPolicy());
             return StudioDeploymentResolveResponse.resolved(
                     candidate.candidateId(),
-                    selections(outcome),
+                    selections(outcome, catalogEntryIdsByArtifact),
                     warnings(candidate));
         } catch (DeploymentResolutionException ex) {
             return StudioDeploymentResolveResponse.invalid(
@@ -178,7 +190,7 @@ public final class StudioDeploymentService {
             case REMOTE_HTTP -> DeploymentShape.REMOTE_MICROSERVICE;
             default -> DeploymentShape.IN_PROCESS_LIBRARY;
         };
-        return new ComponentShapeProfile(shape, Set.of(shape), java.util.Map.of());
+        return new ComponentShapeProfile(shape, Set.of(shape), Map.of());
     }
 
     private SubstrateShapeSupport allShapeSupport() {
@@ -234,10 +246,16 @@ public final class StudioDeploymentService {
                 .toList();
     }
 
-    private List<StudioDeploymentSelection> selections(ResolverOutcome outcome) {
-        return outcome.plan().entries().stream()
-                .map(this::selection)
-                .toList();
+    /** Projector: joins exact plan pins to draft aliases, leaving filesystem responses unattributed by design. */
+    private List<StudioDeploymentSelection> selections(ResolverOutcome outcome,
+            Map<ArtifactIdentity, List<String>> catalogEntryIdsByArtifact) {
+        return outcome.plan().entries().stream().flatMap(entry -> {
+            var projected = selection(entry);
+            if (catalogEntryIdsByArtifact.isEmpty()) return Stream.of(projected);
+            var ids = catalogEntryIdsByArtifact.get(new ArtifactIdentity(entry.artifactCoordinates(), entry.artifactSha256()));
+            if (ids == null || ids.isEmpty()) throw new IllegalStateException("Resolved artifact has no selected catalog identity");
+            return ids.stream().map(projected::withCatalogEntryId);
+        }).toList();
     }
 
     private StudioDeploymentSelection selection(BindingPlanEntry entry) {
