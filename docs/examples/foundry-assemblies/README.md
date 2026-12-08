@@ -319,12 +319,23 @@ still does not start a container.
 1. Compile with signing and verify the intended Foundry-only draft. No Flow workflow input is
    needed when Flow is absent from the signed composition.
 2. In **Manage environments**, choose `local-compose` and the installed `local-docker` worker.
-3. Under **Runtime configuration input**, enter `foundryDeploymentRootPath` and select the
-   `unfurl-foundry/deployment` folder using **Runtime configuration folder**. Studio creates the ZIP
-   automatically with the folder contents at its root (`profiles/` is not wrapped in `deployment/`).
-   Existing ZIP upload remains available for browsers without folder selection.
-   It is retained for this tenant under a `sha256:` reference. Upload non-secret configuration
-   only; use **Configure deployment secrets** for credential values.
+3. Runtime configuration must not contain secrets: Studio and Fabric refuse any file inside a
+   `secrets` folder. `unfurl-foundry/deployment` has two (`secrets/` and `quickstart/secrets/`), so
+   copy the configuration folders into a new folder first:
+
+   ```powershell
+   $config = "$env:TEMP\foundry-runtime-config"
+   New-Item -ItemType Directory -Force $config | Out-Null
+   foreach ($concern in "profiles", "agents", "compositions", "prompts", "registries", "tools") {
+     Copy-Item -Recurse -Force "unfurl-foundry\deployment\$concern" $config
+   }
+   ```
+
+   Under **Runtime configuration input**, enter `foundryDeploymentRootPath` and select that folder
+   using **Runtime configuration folder**. Studio creates the ZIP automatically with the folder
+   contents at its root (`profiles/` is not wrapped in another folder). Existing ZIP upload remains
+   available for browsers without folder selection. It is retained for this tenant under a `sha256:`
+   reference. Use **Configure deployment secrets** for credential values.
 4. In **Service runtime settings (JSON)**, provide real image and launch settings. For the
    no-identity local example, the equivalent of `compose-development-foundry-only.yaml` is:
 

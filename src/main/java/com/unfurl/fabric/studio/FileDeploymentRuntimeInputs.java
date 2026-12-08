@@ -62,6 +62,8 @@ final class FileDeploymentRuntimeInputs implements DeploymentRuntimeInputs {
                         || name.split("/").length > 32) throw invalid("Unsafe or duplicate archive entry");
                 Path output = destination == null ? null : DeploymentWorkspace.confined(destination, destination.resolve(name));
                 if (entry.isDirectory()) { if (output != null) Files.createDirectories(output); continue; }
+                // Secret-mount convention (LLD-deployment-lifecycle): secret values use the secret port, never a runtime input.
+                if (insideSecretsFolder(name)) throw invalid("Runtime input contains a file inside a secrets folder; enter secret values in deployment secrets");
                 files++;
                 if (output != null) Files.createDirectories(output.getParent());
                 try (OutputStream out = output == null ? OutputStream.nullOutputStream() : Files.newOutputStream(output, StandardOpenOption.CREATE_NEW)) {
@@ -75,6 +77,17 @@ final class FileDeploymentRuntimeInputs implements DeploymentRuntimeInputs {
             }
         }
         if (files == 0) throw invalid("Runtime ZIP must contain configuration files");
+    }
+
+    /**
+     * Guard: whether a file sits inside a folder named {@code secrets} in any letter case, the platform's secret-mount
+     * convention. Only folders count, so a file merely named {@code secrets} is ordinary configuration, and an empty
+     * {@code secrets/} directory entry carries no value and is allowed.
+     */
+    static boolean insideSecretsFolder(String name) {
+        String[] parts = name.split("/");
+        for (int index = 0; index < parts.length - 1; index++) if (parts[index].equalsIgnoreCase("secrets")) return true;
+        return false;
     }
 
     /** Produces a stable diagnostic without echoing configuration contents. */

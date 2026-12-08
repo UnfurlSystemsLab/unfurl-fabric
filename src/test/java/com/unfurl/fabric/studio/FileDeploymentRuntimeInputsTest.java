@@ -34,10 +34,41 @@ class FileDeploymentRuntimeInputsTest {
         assertThat(Files.exists(root.resolve("studio-runtime-inputs"))).isFalse();
     }
 
-    /** Fixture factory: creates actual ZIP bytes rather than bypassing extraction validation. */
-    private static byte[] archive(String name, String value) throws IOException {
+    /**
+     * Secret-mount convention: a file inside any folder named secrets is refused on upload and again on materialization
+     * (an archive stored before the rule), while files merely named like secrets and empty secrets folders stay allowed.
+     */
+    @Test void refusesFilesInsideSecretsFolders(@TempDir Path root) throws Exception {
+        var store = new FileDeploymentRuntimeInputs(new StudioStateStore(root.resolve("state.json")));
+        for (String name : new String[] {"secrets/api-key", "quickstart/secrets/tenant-local/providers/google-api-key", "Secrets/key", "a/SECRETS/b"})
+            assertThatThrownBy(() -> store.store("tenant", archive(name, "s3cr3t-content")))
+                    .hasMessageContaining("inside a secrets folder").hasMessageNotContaining("s3cr3t-content");
+        assertThat(Files.exists(root.resolve("studio-runtime-inputs"))).isFalse();
+        String allowed = store.store("tenant", archive("notes/secrets", "plain", "config/secrets.yaml", "plain", "secrets/", null));
+        Path snapshot = store.materialize("tenant", allowed, root.resolve("allowed"));
+        assertThat(Files.isDirectory(snapshot.resolve("secrets"))).isTrue();
+        assertThat(Files.readString(snapshot.resolve("config/secrets.yaml"))).isEqualTo("plain");
+        assertThat(Files.readString(snapshot.resolve("notes/secrets"))).isEqualTo("plain");
+        // An archive retained before this rule existed is refused when a deployment materializes it.
+        byte[] legacy = archive("profiles/profile.yaml", "plain", "secrets/api-key", "value");
+        String digest = com.unfurl.fabric.deploy.DeploymentWorkspace.hash(legacy);
+        Path tenantFolder;
+        try (var walk = Files.list(root.resolve("studio-runtime-inputs"))) { tenantFolder = walk.findFirst().orElseThrow(); }
+        Files.write(tenantFolder.resolve(digest + ".zip"), legacy);
+        assertThatThrownBy(() -> store.materialize("tenant", "sha256:" + digest, root.resolve("legacy")))
+                .hasMessageContaining("inside a secrets folder");
+    }
+
+    /** Fixture factory: creates actual ZIP bytes rather than bypassing extraction validation; a null value is a directory entry. */
+    private static byte[] archive(String... namesAndValues) throws IOException {
         var bytes = new ByteArrayOutputStream();
-        try (var zip = new ZipOutputStream(bytes)) { zip.putNextEntry(new ZipEntry(name)); zip.write(value.getBytes()); zip.closeEntry(); }
+        try (var zip = new ZipOutputStream(bytes)) {
+            for (int index = 0; index < namesAndValues.length; index += 2) {
+                zip.putNextEntry(new ZipEntry(namesAndValues[index]));
+                if (namesAndValues[index + 1] != null) zip.write(namesAndValues[index + 1].getBytes());
+                zip.closeEntry();
+            }
+        }
         return bytes.toByteArray();
     }
 }
