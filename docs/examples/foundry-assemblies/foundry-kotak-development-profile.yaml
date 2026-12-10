@@ -146,6 +146,11 @@ metadata:
     # composition.run: served contracts).
     compositionRunContractId: urn:unfurl:foundry:compositions
     compositionRunContractVersion: 1.0.0
+    # Reconciliation of a composition activation after a restart (Foundry LLD-agent-configurator-and-console 5.6): how
+    # many times a takeover is tried before the activation is recorded OUTCOME_UNKNOWN, and the wait between tries.
+    compositionRecovery:
+      takeoverAttempts: 3
+      backoffMillis: 500
     # No identity provider: no authentication, the body-supplied ExecutionContext on DCP routes, and the management
     # API on a trusted network with the caller named by X-Unfurl-Tenant/X-Unfurl-User. A composition with
     # identity-context needs foundry-kotak-secured-profile.yaml (authentication: required) instead.
