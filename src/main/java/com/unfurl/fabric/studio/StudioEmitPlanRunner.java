@@ -366,15 +366,12 @@ final class StudioEmitPlanRunner {
         return Files.write(path, bytes);
     }
 
-    /** Deletes the run's folder, deepest entries first; a failure to delete is an error, never ignored. */
-    private static void deleteRecursively(Path root) {
-        try (Stream<Path> walk = Files.walk(root)) {
-            for (Path path : walk.sorted(Comparator.reverseOrder()).toList()) {
-                Files.deleteIfExists(path);
-            }
+    /** Deletes a temporary folder, deepest entries first; a failure to delete is an error, never ignored. Shared within Studio. */
+    static void deleteRecursively(Path root) {
+        try {
+            com.unfurl.fabric.deploy.DeploymentWorkspace.deleteTree(root);
         } catch (IOException io) {
-            throw new IllegalStateException("the emit-plan preview could not delete its temporary folder " + root + ": "
-                    + io.getMessage(), io);
+            throw new IllegalStateException("Studio could not delete its temporary folder " + root + ": " + io.getMessage(), io);
         }
     }
 

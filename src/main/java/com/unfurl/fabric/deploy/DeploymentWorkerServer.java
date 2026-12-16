@@ -27,6 +27,7 @@ public final class DeploymentWorkerServer implements AutoCloseable {
     private final DeploymentAdapters adapters;
     private final BiFunction<Path, DeploymentTarget, DeploymentTarget> delivery;
     private final FunctionalWorkerSupport functional;
+    private final ConfigurationExportWorkerSupport exports;
     private final ObjectMapper json = StudioJson.mapper().copy().configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true)
             .configure(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY, true);
 
@@ -42,6 +43,7 @@ public final class DeploymentWorkerServer implements AutoCloseable {
             FunctionalTestRunner.Observer observer) throws IOException {
         this.root = root.toAbsolutePath().normalize(); this.credentialRoot = credentialRoot.toAbsolutePath().normalize();
         this.functional = new FunctionalWorkerSupport(this.root, this.credentialRoot, observer);
+        this.exports = new ConfigurationExportWorkerSupport(this.root, this.credentialRoot, observer);
         this.tenants = Set.copyOf(tenants); this.credential = credential; this.adapters = adapters; this.delivery = delivery;
         if (tenants.isEmpty()) throw new IllegalArgumentException("Worker tenant authorization is required");
         DeploymentWorkspace.confined(this.root, this.root);
@@ -78,8 +80,11 @@ public final class DeploymentWorkerServer implements AutoCloseable {
                 authorize(probe.scope()); validateCredentialPath(probe.scope(), probe.target());
                 reply(exchange, 200, functional.capabilities(probe.scope())); return;
             }
-            if (!exchange.getRequestURI().getPath().equals("/v1/apply")) { reply(exchange, 404, Map.of("code", "WORKER_ROUTE_UNKNOWN")); return; }
+            // D-CX: a configuration export has its own route, because its reply carries the components' bodies.
+            boolean export = exchange.getRequestURI().getPath().equals("/v1/configuration-export");
+            if (!export && !exchange.getRequestURI().getPath().equals("/v1/apply")) { reply(exchange, 404, Map.of("code", "WORKER_ROUTE_UNKNOWN")); return; }
             var invocation = json.readValue(body, DeploymentWorker.Invocation.class); authorize(invocation.scope());
+            if (export != (invocation.action() == DeploymentAdapter.Action.CONFIGURATION_EXPORT)) throw new IllegalArgumentException("Worker route and action differ");
             validateCredentialPath(invocation.scope(), invocation.target());
             if (!slots.tryAcquire()) { reply(exchange, 409, Map.of("code", "WORKER_CAPACITY")); return; }
             try { reply(exchange, 200, execute(invocation)); } finally { slots.release(); }
@@ -107,15 +112,21 @@ public final class DeploymentWorkerServer implements AutoCloseable {
         String kubeconfig = target.options().get("kubeconfig");
         if (kubeconfig != null) DeploymentWorkspace.confined(credentialRoot, Path.of(kubeconfig));
     }
-    /** Executes once under destination ownership; an incomplete prior journal never triggers automatic replay. */
-    private DeploymentAdapter.Result execute(DeploymentWorker.Invocation invocation) throws Exception {
+    /**
+     * Executes once under destination ownership; an incomplete prior journal never triggers automatic replay. Returns the
+     * {@link DeploymentAdapter.Result}, or for {@code CONFIGURATION_EXPORT} the {@link ConfigurationExportWorkerSupport.Reply}
+     * carrying the bodies, of which only the result is kept, so a repeated export is refused rather than answered from it.
+     */
+    private Object execute(DeploymentWorker.Invocation invocation) throws Exception {
         var scope = invocation.scope();
         Path environment = DeploymentWorkspace.environment(root, scope.tenant(), scope.name());
         Path work = DeploymentWorkspace.confined(root, DeploymentWorkspace.operation(root, scope.tenant(), scope.name(), invocation.operationId()));
         Path plan = DeploymentWorkspace.confined(root, work.resolve("out"));
         if (!Files.isDirectory(plan, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Plan unavailable");
         var adapter = adapters.require(invocation.target().kind());
-        if ((invocation.action() != DeploymentAdapter.Action.FUNCTIONAL_TEST && !adapter.descriptor().actions().contains(invocation.action())) || !adapters.validate(invocation.target()).isEmpty())
+        boolean sourceRead = invocation.action() == DeploymentAdapter.Action.FUNCTIONAL_TEST
+                || invocation.action() == DeploymentAdapter.Action.CONFIGURATION_EXPORT;
+        if ((!sourceRead && !adapter.descriptor().actions().contains(invocation.action())) || !adapters.validate(invocation.target()).isEmpty())
             throw new IllegalArgumentException("Target cannot apply");
         String fingerprint = DeploymentWorkspace.invocationIdentity(invocation);
         Path stamp = work.resolve("worker-request.json"), resultFile = work.resolve("worker-result.json");
@@ -130,6 +141,7 @@ public final class DeploymentWorkerServer implements AutoCloseable {
                     if (!json.readTree(Files.readAllBytes(stamp)).path("fingerprint").asText().equals(fingerprint))
                         throw new IllegalArgumentException("Worker operation identity conflict");
                     if (!Files.isRegularFile(resultFile, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Prior execution is uncertain");
+                    if (invocation.action() == DeploymentAdapter.Action.CONFIGURATION_EXPORT) throw new IOException("Configuration export already ran; start a new operation");
                     return json.readValue(Files.readAllBytes(resultFile), DeploymentAdapter.Result.class);
                 }
                 if (!DeploymentWorkspace.digest(plan).equals(invocation.planSha256())) throw new IOException("Execution plan changed");
@@ -144,6 +156,17 @@ public final class DeploymentWorkerServer implements AutoCloseable {
                 String secrets = invocation.target().options().get("secretsFile");
                 if (secrets != null && !Files.isRegularFile(DeploymentWorkspace.confined(work, Path.of(secrets)), LinkOption.NOFOLLOW_LINKS))
                     throw new IOException("Private secret handoff unavailable");
+                if (invocation.action() == DeploymentAdapter.Action.CONFIGURATION_EXPORT) {
+                    StudioPrivateFiles.write(stamp, json.writeValueAsBytes(Map.of("fingerprint", fingerprint)), false);
+                    ConfigurationExportWorkerSupport.Reply reply;
+                    try { reply = exports.execute(invocation, plan, journal); }
+                    catch (Exception refused) {
+                        reply = new ConfigurationExportWorkerSupport.Reply(new DeploymentAdapter.Result(false,
+                                "Configuration export preflight refused; no component was read", Map.of("outcome", "REFUSED")), List.of());
+                    }
+                    StudioPrivateFiles.write(resultFile, json.writeValueAsBytes(reply.result()), false);
+                    return reply;
+                }
                 if (invocation.action() == DeploymentAdapter.Action.FUNCTIONAL_TEST) {
                     try { functional.validate(invocation, plan, journal); }
                     catch (Exception refused) {
@@ -178,6 +201,8 @@ public final class DeploymentWorkerServer implements AutoCloseable {
                     var evidence = new HashMap<>(result.resources());
                     try { evidence.put("test.baseline", functional.baseline(invocation, plan)); }
                     catch (Exception unavailable) { evidence.put("test.baseline", "unavailable; functional tests require a fresh observed deployment"); }
+                    // The authored-configuration seed, observed once and never changing the apply's result (fabric HLD 9.3).
+                    evidence.putAll(ConfigurationSeedObservations.observe(invocation, plan, credentialRoot));
                     result = new DeploymentAdapter.Result(result.successful(), result.message(), evidence);
                 }
                 var safe = new DeploymentAdapter.Result(result.successful(), result.successful()
@@ -187,7 +212,10 @@ public final class DeploymentWorkerServer implements AutoCloseable {
             }
         }
     }
-    /** Writes only bounded typed metadata; credentials and raw tool streams never enter a response. */
+    /**
+     * Writes only bounded typed values; credentials and raw tool streams never enter a response. The one body a reply
+     * carries is a configuration export's components' answers (D-CX), bounded by the reader.
+     */
     private void reply(HttpExchange exchange, int status, Object value) throws IOException {
         byte[] bytes = json.writeValueAsBytes(value); exchange.getResponseHeaders().set("Content-Type", "application/json");
         exchange.getResponseHeaders().set("Cache-Control", "no-store"); exchange.sendResponseHeaders(status, bytes.length);

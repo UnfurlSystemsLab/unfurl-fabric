@@ -32,17 +32,26 @@ class EmitTargetInputsTest {
                 .containsEntry("componentArtifactsPath", DIR.resolve("jars").toString())
                 .containsEntry("flowConfigPath", DIR.resolve("flow-config").toString())
                 .containsEntry("flowSecretsPath", DIR.resolve("flow-secrets").toString())
+                .containsEntry("configurationPath", DIR.resolve("configuration").toString())
                 .containsEntry("serviceConfigPath.catalog", "/mounts/catalog-config")
                 .containsEntry("trustKeysPath", "/operator/keys");
         assertThat(built.environment()).isEqualTo("local");
     }
 
-    /** k8s receives only the composition-part inputs; it cannot deliver operator mounts. */
+    /** k8s receives only the composition-part inputs, the configuration export among them; it cannot deliver operator mounts. */
     @Test
     void k8sReceivesOnlyTheCompositionPartInputs() {
         DeploymentTarget built = everything(target("k8s", Map.of())).build();
 
-        assertThat(built.options()).containsOnlyKeys("runtimeBindingPath", "dcpRuntimeBundlePath", "trustKeysPath");
+        assertThat(built.options()).containsOnlyKeys("runtimeBindingPath", "dcpRuntimeBundlePath", "trustKeysPath", "configurationPath");
+    }
+
+    /** The configuration export is an operator path option, so an environment binds it as a runtime input. */
+    @Test
+    void theConfigurationExportIsAnOperatorPathOption() {
+        assertThat(EmitTargetInputs.isOperatorPathOption("configurationPath")).isTrue();
+        assertThat(EmitTargetInputs.CONFIGURATION).isEqualTo(com.unfurl.deploy.spi.AuthoredConfigurationDelivery.CONFIGURATION_PATH);
+        assertThat(EmitTargetInputs.isOperatorPathOption("runtimeBindingPath")).as("a generated input is not").isFalse();
     }
 
     /** Another kind is returned unchanged, and an unset path is not threaded. */
@@ -66,6 +75,7 @@ class EmitTargetInputsTest {
                 .trustKeys(DIR.resolve("keys"))
                 .flowConfig(DIR.resolve("flow-config"))
                 .flowSecrets(DIR.resolve("flow-secrets"))
+                .configuration(DIR.resolve("configuration"))
                 .serviceMounts(Map.of("serviceConfigPath.catalog", "/mounts/catalog-config"));
     }
 

@@ -13,14 +13,15 @@ import java.util.Map;
  *
  * <p>Rules, per target kind:
  * <ul>
- *   <li>{@code local-compose} receives every path: the signed contract and substrate profile (for a STRICT runtime
+ *   <li>{@code local-compose} receives every path, the configuration export included: the signed contract and substrate profile (for a STRICT runtime
  *       profile), the runtime binding, the DCP runtime bundle, the Flow and Foundry deployment roots, the hosted
  *       components' jars ({@code componentArtifactsPath}, HLD-in-process-component-hosting §8), the trust keys, Flow's
  *       operator config and secrets mounts (HLD-needs-driven-identity §8), and each declared service's operator mounts
  *       (emitter HLD-E §4.0d).</li>
  *   <li>{@code k8s} receives only the composition-part inputs ({@code runtimeBindingPath}, {@code dcpRuntimeBundlePath},
- *       {@code trustKeysPath}): its declared parts need them, and it cannot deliver operator mounts
- *       (HLD-api-documentation-artifacts §4.1).</li>
+ *       {@code trustKeysPath}, {@code configurationPath}): its declared parts need them, and it cannot deliver operator
+ *       mounts (HLD-api-documentation-artifacts §4.1). {@code configurationPath} is the authored configuration export the
+ *       emitter places in each listed component's part (HLD-authored-configuration-export §8, emitter HLD-E §4.0d).</li>
  *   <li>Any other kind is returned unchanged.</li>
  * </ul>
  * A value already in the target's own options wins ({@code putIfAbsent}), so an operator's target file can override any
@@ -47,6 +48,8 @@ public final class EmitTargetInputs {
     public static final String FLOW_CONFIG = "flowConfigPath";
     /** Target option: Flow's operator secrets mount. */
     public static final String FLOW_SECRETS = "flowSecretsPath";
+    /** Target option: the unpacked authored configuration export folder; the emitter's own option name. */
+    public static final String CONFIGURATION = com.unfurl.deploy.spi.AuthoredConfigurationDelivery.CONFIGURATION_PATH;
 
     /** Target option prefix: a declared service's operator config mount, {@code serviceConfigPath.<name>}. */
     public static final String SERVICE_CONFIG_PREFIX = "serviceConfigPath.";
@@ -55,7 +58,7 @@ public final class EmitTargetInputs {
 
     /**
      * Whether a target option names an operator path the emitter reads: Flow's workflows, the Foundry deployment root,
-     * Flow's config and secrets mounts, or a declared service's mounts. These are the operator's deployment inputs, as
+     * Flow's config and secrets mounts, a declared service's mounts, or the authored configuration export. These are the operator's deployment inputs, as
      * opposed to the generated handoff paths and to plain options such as images.
      *
      * @param key a target option key.
@@ -63,7 +66,8 @@ public final class EmitTargetInputs {
      */
     public static boolean isOperatorPathOption(String key) {
         return FLOW_WORKFLOWS.equals(key) || FOUNDRY_DEPLOYMENT_ROOT.equals(key) || FLOW_CONFIG.equals(key)
-                || FLOW_SECRETS.equals(key) || key.startsWith(SERVICE_CONFIG_PREFIX) || key.startsWith(SERVICE_SECRETS_PREFIX);
+                || FLOW_SECRETS.equals(key) || CONFIGURATION.equals(key) || key.startsWith(SERVICE_CONFIG_PREFIX)
+                || key.startsWith(SERVICE_SECRETS_PREFIX);
     }
 
     private final DeploymentTarget target;
@@ -77,6 +81,7 @@ public final class EmitTargetInputs {
     private Path trustKeys;
     private Path flowConfig;
     private Path flowSecrets;
+    private Path configuration;
     private Map<String, String> serviceMounts = Map.of();
 
     private EmitTargetInputs(DeploymentTarget target) {
@@ -126,6 +131,9 @@ public final class EmitTargetInputs {
     /** @param path Flow's operator secrets mount ({@code flowSecretsPath}). */
     public EmitTargetInputs flowSecrets(Path path) { this.flowSecrets = path; return this; }
 
+    /** @param path the unpacked authored configuration export ({@code configurationPath}); null means none. */
+    public EmitTargetInputs configuration(Path path) { this.configuration = path; return this; }
+
     /**
      * @param mounts declared services' operator mounts, already keyed {@code serviceConfigPath.<name>} and
      *               {@code serviceSecretsPath.<name>}; null means none.
@@ -146,6 +154,7 @@ public final class EmitTargetInputs {
             putIfPresent(options, RUNTIME_BINDING, runtimeBinding);
             putIfPresent(options, DCP_RUNTIME_BUNDLE, dcpRuntimeBundle);
             putIfPresent(options, TRUST_KEYS, trustKeys);
+            putIfPresent(options, CONFIGURATION, configuration);
             return withOptions(options);
         }
         if (!"local-compose".equals(target.kind())) {
@@ -162,6 +171,7 @@ public final class EmitTargetInputs {
         putIfPresent(options, TRUST_KEYS, trustKeys);
         putIfPresent(options, FLOW_CONFIG, flowConfig);
         putIfPresent(options, FLOW_SECRETS, flowSecrets);
+        putIfPresent(options, CONFIGURATION, configuration);
         serviceMounts.forEach(options::putIfAbsent);
         return withOptions(options);
     }

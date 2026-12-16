@@ -53,10 +53,14 @@ public final class StudioDeploymentWorkers {
             throw new IllegalArgumentException("An authorized execution worker is required for functional testing");
         return new HttpDeploymentWorker(profile.endpoint(), profile.tokenFile(), profile.trustedNetwork());
     }
-    /** Selects exactly the requested execution location; unknown IDs and unsupported kinds never fall back locally. */
+    /**
+     * Selects exactly the requested execution location; unknown IDs and unsupported kinds never fall back locally. The
+     * local adapter is decorated so an apply that cannot observe the authored-configuration seed says so
+     * ({@link ConfigurationSeedObservations#withoutWorker}).
+     */
     public DeploymentAdapter select(DeploymentAdapter local, String tenant, String environment, DeploymentTarget target) {
         String id = target.options().get("executionWorker");
-        if (id == null || id.isBlank()) return local;
+        if (id == null || id.isBlank()) return ConfigurationSeedObservations.withoutWorker(local);
         Profile profile = profiles.get(id);
         if (profile == null || !profile.kinds().contains(target.kind()) || root == null)
             throw new IllegalArgumentException("Selected execution worker is not installed for this target");

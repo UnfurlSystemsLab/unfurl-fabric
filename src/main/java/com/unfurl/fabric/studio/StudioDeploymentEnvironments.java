@@ -26,7 +26,9 @@ import java.util.regex.Pattern;
  * {@code DeploymentTarget}, its kind is one the server's {@code EmitterBootstrap} installs, and the binding inputs are read
  * by {@link RuntimeBindingInputs#fromMap}, one input at a time so every problem is named. Identity references must be
  * {@code secret://} or {@code config://} URIs. A secret store is checked against what this slice delivers (HLD-E3
- * §10.1, {@link #secretStoreProblems}). Rules that depend on a contract are the emit-plan preview's.
+ * §10.1, {@link #secretStoreProblems}). A bound configuration export is checked by the {@link ExportCheck} Strategy
+ * (HLD-authored-configuration-export §8: the checks that need nothing but the export). Rules that depend on a contract
+ * are the emit-plan preview's and the emitter's.
  *
  * <p>Thread safety: writes are serialized per instance; reads see a consistent snapshot of a tenant's map.
  */
@@ -73,19 +75,38 @@ public final class StudioDeploymentEnvironments {
     private final Runnable persist;
     private final Clock clock;
     private final Supplier<List<String>> installedKinds;
+    private final ExportCheck exports;
+
+    /**
+     * Strategy: the save-time check of a bound authored configuration export (HLD-authored-configuration-export §8),
+     * the {@code CONFIGURATION_INVALID} rules that need only the export itself.
+     */
+    @FunctionalInterface
+    interface ExportCheck {
+        /**
+         * @param tenant the tenant whose runtime inputs a reference names
+         * @param option {@code configurationPath} (an operator folder) or {@code runtimeInput.configurationPath} (a
+         *               {@code sha256:} runtime-input reference)
+         * @param value  the option's value, already of the option's shape
+         * @return the problem, naming the export; empty when the export passes
+         */
+        Optional<String> problem(String tenant, String option, String value);
+    }
 
     /**
      * @param byTenant       the tenant-keyed map Studio persists; this repository owns writes to it.
      * @param persist        saves Studio state after a change.
      * @param clock          the time source of {@code updatedAt}.
      * @param installedKinds the target kinds the server's emitters provide.
+     * @param exports        the check of a bound configuration export.
      */
     StudioDeploymentEnvironments(Map<String, Map<String, StudioDeploymentEnvironment>> byTenant, Runnable persist,
-                                 Clock clock, Supplier<List<String>> installedKinds) {
+                                 Clock clock, Supplier<List<String>> installedKinds, ExportCheck exports) {
         this.byTenant = byTenant;
         this.persist = persist;
         this.clock = clock;
         this.installedKinds = installedKinds;
+        this.exports = java.util.Objects.requireNonNull(exports, "exports");
     }
 
     /** One problem of a refused save. @param path the field path. @param message what is wrong. */
@@ -233,6 +254,18 @@ public final class StudioDeploymentEnvironments {
                     || target.options().containsKey(input) || value == null || !value.matches("sha256:[a-f0-9]{64}"))
                 problems.add(new Problem("target.options." + key, "must bind one operator input to an immutable sha256 reference; generated inputs and conflicting paths are refused"));
         });
+        if (target != null) {
+            // A configuration export is checked when it is bound, by reference or as an operator folder (HLD §8).
+            String bound = "runtimeInput." + com.unfurl.fabric.deploy.EmitTargetInputs.CONFIGURATION;
+            String reference = target.options().get(bound);
+            String folder = target.options().get(com.unfurl.fabric.deploy.EmitTargetInputs.CONFIGURATION);
+            if (reference != null && folder == null && reference.matches("sha256:[a-f0-9]{64}")) {
+                exports.problem(tenant, bound, reference).ifPresent(problem -> problems.add(new Problem("target.options." + bound, problem)));
+            } else if (folder != null && reference == null) {
+                exports.problem(tenant, com.unfurl.fabric.deploy.EmitTargetInputs.CONFIGURATION, folder).ifPresent(problem ->
+                        problems.add(new Problem("target.options." + com.unfurl.fabric.deploy.EmitTargetInputs.CONFIGURATION, problem)));
+            }
+        }
 
         if (target != null && target.options().containsKey("rolloutTimeoutSeconds")) {
             try {

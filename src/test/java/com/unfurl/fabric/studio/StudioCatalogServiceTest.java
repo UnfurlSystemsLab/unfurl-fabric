@@ -1028,6 +1028,258 @@ class StudioCatalogServiceTest {
         }
     }
 
+    /**
+     * Authored configuration export end to end on the path without identity in the contract (Fabric
+     * HLD-authored-configuration-export section 7; rule 6, the trusted-network path): a real signed Flow and Foundry
+     * deployment is applied through an installed execution worker, which records the workload baseline; the export reads
+     * the declaring component (Foundry) through its emitted service, lists Flow as not declared, and stores one signed,
+     * pinned ZIP as a tenant runtime input. The record, the list and the verified content agree; another tenant sees
+     * nothing; an export from a superseded deployment is refused before any read; a retried start is idempotent.
+     */
+    @Test void exportsTheAuthoredConfigurationOfTheCurrentDeployment(@TempDir Path dir) throws Exception {
+        KeyPair keys = generateStudioSigningKeyPair();
+        Path privateKey = writePrivateKeyPem(dir, "export-private.pem", keys);
+        Path publicKey = writePublicKeyPem(dir, "export-public.pem", keys);
+        Path trusted = Files.createDirectories(dir.resolve("export-trusted"));
+        writePublicKeyPem(trusted, "studio.pem", keys);
+        Map<String, String> previous = new LinkedHashMap<>();
+        for (String key : List.of("unfurl.studio.signing.privateKey", "unfurl.studio.signing.publicKey", "unfurl.studio.trust.keysDir",
+                "unfurl.studio.deployment.workers", "unfurl.worker.functional.endpoints")) previous.put(key, System.getProperty(key));
+        Path token = dir.resolve("worker-token");
+        com.unfurl.fabric.deploy.WorkerCredentials.provision(token);
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        byte[] envelope = com.unfurl.dcp.authoredconfig.ExportEnvelope.of("foundry-authored@1", "tenant-a",
+                Map.of("agents/support-triage-1.json", "{\"instructions\":\"authored-content-marker\"}".getBytes(StandardCharsets.UTF_8))).encode();
+        com.sun.net.httpserver.HttpServer foundry = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        foundry.createContext("/management/configuration", exchange -> {
+            reads.incrementAndGet();
+            boolean scoped = "tenant-a".equals(exchange.getRequestHeaders().getFirst("X-Unfurl-Tenant"))
+                    && exchange.getRequestHeaders().getFirst("Authorization") == null;
+            byte[] body = scoped ? envelope : new byte[0];
+            exchange.sendResponseHeaders(scoped ? 200 : 400, body.length == 0 ? -1 : body.length);
+            if (body.length > 0) exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        // The seed status route (A.16 seed_status_path): what the second environment's Foundry seeded, read once after APPLY.
+        var seedReads = new java.util.concurrent.atomic.AtomicInteger();
+        var seededDigest = new java.util.concurrent.atomic.AtomicReference<String>();
+        foundry.createContext("/management/configuration/seed", exchange -> {
+            seedReads.incrementAndGet();
+            boolean scoped = "tenant-a".equals(exchange.getRequestHeaders().getFirst("X-Unfurl-Tenant"))
+                    && exchange.getRequestHeaders().getFirst("Authorization") == null && seededDigest.get() != null;
+            byte[] body = scoped ? new com.unfurl.dcp.authoredconfig.SeedStatus(com.unfurl.dcp.authoredconfig.SeedStatus.State.APPLIED,
+                    seededDigest.get(), seededDigest.get()).encode() : new byte[0];
+            exchange.sendResponseHeaders(scoped ? 200 : 400, body.length == 0 ? -1 : body.length);
+            if (body.length > 0) exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        foundry.start();
+        StudioServer studio = null;
+        com.unfurl.deployment.spi.DeploymentAdapter workerAdapter = new com.unfurl.deployment.spi.DeploymentAdapter() {
+            /** The worker's installed target: APPLY only. */
+            public Descriptor descriptor() { return new Descriptor("local-compose", "1", Set.of(Action.APPLY), Set.of(), List.of()); }
+            /** Controlled prerequisite observation for this side-effect-free fixture. */
+            public Availability availability(com.unfurl.deployment.policy.DeploymentTarget target) { return new Availability(true, "test host"); }
+            /** Test Adapter: the worker's apply, without Docker. */
+            public Result execute(Command command) { return new Result(true, "test apply", Map.of()); }
+        };
+        try (var worker = new com.unfurl.fabric.deploy.DeploymentWorkerServer(new java.net.InetSocketAddress("127.0.0.1", 0), dir, dir,
+                Set.of("tenant-a", "tenant-b"), () -> { try { return com.unfurl.fabric.deploy.WorkerCredentials.read(token); }
+                    catch (IOException unreadable) { throw new IllegalStateException(unreadable); } },
+                new com.unfurl.deployment.spi.DeploymentAdapters(List.of(workerAdapter)), (plan, selected) -> selected,
+                (scope, selected, plan) -> "a".repeat(64))) {
+            worker.start();
+            System.setProperty("unfurl.studio.signing.privateKey", privateKey.toString());
+            System.setProperty("unfurl.studio.signing.publicKey", publicKey.toString());
+            System.setProperty("unfurl.studio.trust.keysDir", trusted.toString());
+            System.setProperty("unfurl.studio.deployment.workers", StudioJson.mapper().writeValueAsString(List.of(Map.of(
+                    "id", "worker-1", "endpoint", "http://127.0.0.1:" + worker.port(), "tokenFile", token.toString(),
+                    "trustedNetwork", true, "kinds", List.of("local-compose")))));
+            var service = flowfoundrySessionService(dir, new StudioStateStore(dir.resolve("state.json")), true);
+            service.useEmitters(new com.unfurl.deploy.core.EmitterBootstrap(List.of(localComposeWithAdapter(workerAdapter))));
+            var created = flowfoundryDraftSession(service);
+            addComponent(service, created.session(), "uploaded:flow.jar", 0);
+            addComponent(service, created.session(), "uploaded:foundry.jar", 1);
+            var base = localEnvironment(dir, 0, null, null);
+            var options = new LinkedHashMap<>(base.target().options());
+            options.put("executionWorker", "worker-1");
+            service.saveDeploymentEnvironment("tenant-a", "local", new StudioDeploymentEnvironmentRequest(0,
+                    new StudioDeploymentEnvironment.Target(base.target().kind(), base.target().environment(), base.target().region(),
+                            base.target().endpoint(), options, base.target().credentialRefs()), base.bindings()));
+            service.compileCandidate("tenant-a", "assembly-flow", created.session().sessionId(),
+                    new StudioCompileDraftCandidateRequest("tenant-a", "assembly-flow", created.session().sessionId(), 2, true, containerPolicy()));
+            var preview = service.emitPlan("tenant-a", "assembly-flow", created.session().sessionId(), "local", Optional.of(containerPolicy()));
+            assertThat(preview.available()).as(String.valueOf(preview.absentReason())).isTrue();
+            for (var secret : preview.requiredSecrets()) {
+                var status = service.deploymentSecretStatus("tenant-a", "local");
+                service.saveDeploymentSecret("tenant-a", "local", secret.reference(), status.revision(), "synthetic-test-value".toCharArray());
+            }
+            String first = java.util.UUID.randomUUID().toString();
+            service.deploySession("tenant-a", "assembly-flow", created.session().sessionId(), new StudioCatalogService.DeploymentRequest(
+                    "local", first, preview.provenance().contractHash(), preview.environmentSha256(), containerPolicy()));
+            assertThat(awaitDeployment(service, "local", first).path("status").asText()).isEqualTo("SUCCEEDED");
+            String current = java.util.UUID.randomUUID().toString();
+            service.deploySession("tenant-a", "assembly-flow", created.session().sessionId(), new StudioCatalogService.DeploymentRequest(
+                    "local", current, preview.provenance().contractHash(), preview.environmentSha256(), containerPolicy()));
+            var applied = awaitDeployment(service, "local", current);
+            assertThat(applied.path("status").asText()).isEqualTo("SUCCEEDED");
+            assertThat(applied.path("observations").path("test.baseline").asText()).isEqualTo("a".repeat(64));
+            assertThat(applied.path("observations").toString()).as("no export delivered, no seed observed").doesNotContain("configurationSeed");
+            Path plan = com.unfurl.fabric.deploy.DeploymentWorkspace.operation(dir, "tenant-a", "local", current).resolve("out");
+            String alias = com.unfurl.fabric.deploy.EmittedServices.byAlias(plan, "local-compose").entrySet().stream()
+                    .filter(service2 -> service2.getValue().contains("foundry")).map(Map.Entry::getKey).findFirst().orElseThrow();
+            System.setProperty("unfurl.worker.functional.endpoints", StudioJson.mapper().writeValueAsString(Map.of("tenant-a", Map.of("local",
+                    Map.of(alias, Map.of("origin", "http://127.0.0.1:" + foundry.getAddress().getPort()))))));
+
+            assertThatThrownBy(() -> service.startConfigurationExport("tenant-a", "local", first,
+                    new StudioCatalogService.ConfigurationExportRequest(java.util.UUID.randomUUID().toString())))
+                    .as("a superseded deployment is not the current one").hasMessageContaining("CONFIGURATION_EXPORT_SOURCE_INVALID");
+            String export = java.util.UUID.randomUUID().toString();
+            var request = new StudioCatalogService.ConfigurationExportRequest(export);
+            studio = new StudioServer("127.0.0.1", 0, service);
+            studio.start();
+            String routes = "http://127.0.0.1:" + studio.port() + "/studio/tenants/tenant-a/";
+            var http = java.net.http.HttpClient.newHttpClient();
+            var started = http.send(java.net.http.HttpRequest.newBuilder(URI.create(routes + "deployment-environments/local/deployments/" + current
+                    + "/configuration-exports")).POST(java.net.http.HttpRequest.BodyPublishers.ofString("{\"operationId\":\"" + export + "\"}"))
+                    .build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+            assertThat(started.statusCode()).as(started.body()).isEqualTo(202);
+            assertThat(StudioJson.mapper().readTree(started.body()).path("id").asText()).isEqualTo(export);
+            var exported = awaitDeployment(service, "local", export);
+            assertThat(exported.path("status").asText()).as(exported.toString()).isEqualTo("SUCCEEDED");
+            assertThat(exported.path("action").asText()).isEqualTo("CONFIGURATION_EXPORT");
+            var observations = exported.path("observations");
+            assertThat(observations.path("configuration.code").asText()).isEqualTo("CONFIGURATION_EXPORTED");
+            assertThat(observations.toString()).as("observations never carry the configuration itself").doesNotContain("authored-content-marker");
+            String reference = observations.path("configuration.reference").asText();
+            assertThat(reference).matches("sha256:[a-f0-9]{64}");
+            service.startConfigurationExport("tenant-a", "local", current, request);
+            assertThat(reads.get()).as("a retried start is the same operation; the component is read once").isEqualTo(1);
+
+            var record = StudioJson.mapper().valueToTree(service.configurationExport("tenant-a", reference));
+            assertThat(record.path("source").path("deploymentId").asText()).isEqualTo(current);
+            assertThat(record.path("components")).singleElement().satisfies(component -> {
+                assertThat(component.path("claimUri").asText()).isEqualTo("urn:unfurl:test:foundry");
+                assertThat(component.path("files").asInt()).isEqualTo(1);
+            });
+            seededDigest.set(record.path("components").get(0).path("bundleDigest").asText());
+            assertThat(record.path("notExportable")).singleElement().satisfies(listed -> {
+                assertThat(listed.path("claimUri").asText()).isEqualTo("urn:unfurl:test:flow");
+                assertThat(listed.path("reason").asText()).isEqualTo("NOT_DECLARED");
+            });
+            assertThat(StudioJson.mapper().<com.fasterxml.jackson.databind.JsonNode>valueToTree(service.configurationExports("tenant-a")).size()).isEqualTo(1);
+            byte[] archive = service.configurationExportContent("tenant-a", reference);
+            assertThat("sha256:" + com.unfurl.fabric.deploy.DeploymentWorkspace.hash(archive)).isEqualTo(reference);
+            var download = http.send(java.net.http.HttpRequest.newBuilder(URI.create(routes + "configuration-exports/" + reference + "/content"))
+                    .GET().build(), java.net.http.HttpResponse.BodyHandlers.ofByteArray());
+            assertThat(download.statusCode()).isEqualTo(200);
+            assertThat(download.headers().firstValue("Content-Type")).hasValue("application/zip");
+            assertThat(download.headers().firstValue("Cache-Control")).hasValue("no-store");
+            assertThat(download.body()).isEqualTo(archive);
+            Path unpacked = Files.createDirectories(dir.resolve("unpacked"));
+            try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(archive))) {
+                for (java.util.zip.ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
+                    Path file = unpacked.resolve(entry.getName());
+                    Files.createDirectories(file.getParent());
+                    Files.write(file, zip.readAllBytes());
+                }
+            }
+            var manifest = com.unfurl.deploy.spi.AuthoredConfigurationDelivery.check(unpacked, "the downloaded export");
+            assertThat(manifest.contractHash()).isEqualTo(record.path("contractHash").asText());
+            assertThat(Files.readString(unpacked.resolve("components/c1/agents/support-triage-1.json"))).isEqualTo("{\"instructions\":\"authored-content-marker\"}");
+
+            assertThat(StudioJson.mapper().<com.fasterxml.jackson.databind.JsonNode>valueToTree(service.configurationExports("tenant-b")).size()).isZero();
+            assertThatThrownBy(() -> service.configurationExport("tenant-b", reference)).isInstanceOf(java.util.NoSuchElementException.class);
+            assertThatThrownBy(() -> service.configurationExportContent("tenant-b", reference)).isInstanceOf(java.util.NoSuchElementException.class);
+
+            // A second environment binds the export by reference: the save checks it, and its emit delivers it in the
+            // declaring component's composition part (HLD sections 8 and 9.1). Another runtime input is not an export.
+            var bytes = new java.io.ByteArrayOutputStream();
+            try (var zip = new java.util.zip.ZipOutputStream(bytes)) {
+                zip.putNextEntry(new java.util.zip.ZipEntry("config/application.yaml"));
+                zip.write("mode: test".getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+            String notAnExport = service.storeDeploymentRuntimeInput("tenant-a", bytes.toByteArray());
+            var staging = new LinkedHashMap<>(options);
+            staging.put("runtimeInput.configurationPath", notAnExport);
+            assertThatThrownBy(() -> service.saveDeploymentEnvironment("tenant-a", "staging", new StudioDeploymentEnvironmentRequest(0,
+                    new StudioDeploymentEnvironment.Target("local-compose", "staging", null, null, staging, List.of()), base.bindings())))
+                    .isInstanceOfSatisfying(StudioDeploymentEnvironments.Invalid.class, invalid -> assertThat(invalid.problems())
+                            .singleElement().satisfies(problem -> assertThat(problem.message()).startsWith("CONFIGURATION_INVALID")));
+            staging.put("runtimeInput.configurationPath", reference);
+            service.saveDeploymentEnvironment("tenant-a", "staging", new StudioDeploymentEnvironmentRequest(0,
+                    new StudioDeploymentEnvironment.Target("local-compose", "staging", null, null, staging, List.of()), base.bindings()));
+            var seeded = service.emitPlan("tenant-a", "assembly-flow", created.session().sessionId(), "staging", Optional.of(containerPolicy()));
+            assertThat(seeded.available()).as(String.valueOf(seeded.absentReason())).isTrue();
+            for (var secret : seeded.requiredSecrets()) {
+                var status = service.deploymentSecretStatus("tenant-a", "staging");
+                service.saveDeploymentSecret("tenant-a", "staging", secret.reference(), status.revision(), "synthetic-test-value".toCharArray());
+            }
+            System.setProperty("unfurl.worker.functional.endpoints", StudioJson.mapper().writeValueAsString(Map.of("tenant-a", Map.of(
+                    "local", Map.of(alias, Map.of("origin", "http://127.0.0.1:" + foundry.getAddress().getPort())),
+                    "staging", Map.of(alias, Map.of("origin", "http://127.0.0.1:" + foundry.getAddress().getPort()))))));
+            String second = java.util.UUID.randomUUID().toString();
+            service.deploySession("tenant-a", "assembly-flow", created.session().sessionId(), new StudioCatalogService.DeploymentRequest(
+                    "staging", second, seeded.provenance().contractHash(), seeded.environmentSha256(), containerPolicy()));
+            var stagingApply = awaitDeployment(service, "staging", second);
+            assertThat(stagingApply.path("status").asText()).as(stagingApply.toString()).isEqualTo("SUCCEEDED");
+            // The worker read the seed once after APPLY and recorded it (HLD section 9.3); the plan pinned its request.
+            var seedObserved = stagingApply.path("observations");
+            assertThat(seedObserved.path("configurationSeed." + alias).asText()).as(seedObserved.toString()).isEqualTo("APPLIED");
+            assertThat(seedObserved.path("configurationSeed." + alias + ".bundleDigest").asText()).isEqualTo(seededDigest.get());
+            assertThat(seedObserved.path("configurationSeed." + alias + ".recordedDigest").asText()).isEqualTo(seededDigest.get());
+            assertThat(seedReads.get()).isEqualTo(1);
+            var seedRequest = StudioJson.mapper().readTree(com.unfurl.fabric.deploy.DeploymentWorkspace.operation(dir, "tenant-a", "staging", second)
+                    .resolve("out").resolve(com.unfurl.fabric.deploy.ConfigurationSeedObservations.REQUEST_FILE).toFile());
+            assertThat(seedRequest.path("components")).singleElement().satisfies(component -> {
+                assertThat(component.path("service").asText()).isEqualTo(alias);
+                assertThat(component.path("path").asText()).isEqualTo("/management/configuration/seed");
+                assertThat(component.path("claimUri").asText()).isEqualTo("urn:unfurl:test:foundry");
+            });
+            Path delivered = com.unfurl.fabric.deploy.DeploymentWorkspace.operation(dir, "tenant-a", "staging", second)
+                    .resolve("out/foundry-composition/configuration");
+            assertThat(com.unfurl.deploy.spi.AuthoredConfigurationDelivery.check(delivered.getParent().resolve("configuration"),
+                    "the delivered export").contractHash()).as("the second environment runs the contract it was exported from")
+                    .isEqualTo(manifest.contractHash());
+            assertThat(Files.readString(delivered.resolve("components/c1/agents/support-triage-1.json")))
+                    .isEqualTo("{\"instructions\":\"authored-content-marker\"}");
+        } finally {
+            if (studio != null) studio.close();
+            foundry.stop(0);
+            previous.forEach(StudioCatalogServiceTest::restoreProperty);
+        }
+    }
+
+    /** Polls the environment's history until the operation is terminal, at most ten seconds. */
+    private static com.fasterxml.jackson.databind.JsonNode awaitDeployment(StudioCatalogService service, String environment, String id)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        com.fasterxml.jackson.databind.JsonNode found = null;
+        do {
+            for (var item : StudioJson.mapper().valueToTree(service.deploymentHistory("tenant-a", environment))) {
+                if (id.equals(item.path("id").asText())) found = item;
+            }
+            String status = found == null ? "" : found.path("status").asText();
+            if (found != null && !status.equals("QUEUED") && !status.equals("RUNNING")) return found;
+            Thread.sleep(10);
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError("Operation did not finish: " + found);
+    }
+
+    /** Fixture provider: the real Compose emitter, with its local deployment adapter replaced (never called through a worker). */
+    private static com.unfurl.deploy.spi.EmitterProvider localComposeWithAdapter(com.unfurl.deployment.spi.DeploymentAdapter adapter) {
+        var real = new com.unfurl.deploy.compose.ComposeEmitterProvider();
+        return new com.unfurl.deploy.spi.EmitterProvider() {
+            /** Uses the actual target kind and emitter for deterministic signed realization. */
+            public String targetKind() { return real.targetKind(); }
+            /** Keeps the real emit and verification. */
+            public com.unfurl.deploy.spi.DeployEmitter create(com.unfurl.deploy.spi.EmitterConfig config) { return real.create(config); }
+            /** The local adapter, whose descriptor the worker selection projects. */
+            public Optional<com.unfurl.deployment.spi.DeploymentAdapter> deploymentAdapter() { return Optional.of(adapter); }
+        };
+    }
+
     // ---- P2d: the emit-plan preview (LLD-fabric-studio-api, StudioEmitPlanPreview) ----
 
     /** Real signed realization is retained and applied through an injected port once; no external process is started. */
@@ -2714,6 +2966,14 @@ class StudioCatalogServiceTest {
      * exercise restart behavior without changing the runbook catalog/session setup.
      */
     private static StudioCatalogService flowfoundrySessionService(Path dir, StudioStateStore store) throws Exception {
+        return flowfoundrySessionService(dir, store, false);
+    }
+
+    /**
+     * Fixture service: as above; with {@code foundryAuthored}, Foundry's claim declares authored configuration (DCP
+     * HLD-C2 A.16), so it is the component an export reads.
+     */
+    private static StudioCatalogService flowfoundrySessionService(Path dir, StudioStateStore store, boolean foundryAuthored) throws Exception {
         StudioCatalogService service = new StudioCatalogService(store, null);
         StudioCatalogAdmissionResponse admission = service.admit("tenant-a", new StudioCatalogAdmissionRequest(
                 "assembly-flow",
@@ -2731,7 +2991,9 @@ class StudioCatalogServiceTest {
                                 "",
                                 Base64.getEncoder().encodeToString(jarWithManifest(
                                         dir,
-                                        catalogManifestYaml("foundry", "agent.run")))))));
+                                        foundryAuthored ? authoredCatalogManifestYaml("foundry", "agent.run")
+                                                : catalogManifestYaml("foundry", "agent.run"),
+                                        foundryAuthored ? Map.of(MANAGEMENT_OPENAPI_PATH, MANAGEMENT_OPENAPI) : Map.of()))))));
         assertThat(admission.status()).as("flowfoundry fixture admission results: %s", admission.results())
                 .isEqualTo("VERIFIED");
         service.extractNeeds(
@@ -2804,7 +3066,60 @@ class StudioCatalogServiceTest {
      * Fixture manifest: wraps a pure DCP claim with catalog metadata and a shape profile
      * that supports containerized deployment.
      */
+    private static String authoredCatalogManifestYaml(String name, String capability) {
+        return catalogManifestYaml(name, capability, """
+                api_documents:
+                  - api_id: management
+                    description: The component's management routes.
+                    openapi:
+                      path: %s
+                      media_type: application/vnd.oai.openapi+yaml
+                      sha256: %s
+                    surfaces: [configuration-export]
+                authored_configuration:
+                  format: foundry-authored@1
+                  export_path: /management/configuration
+                  seed_status_path: /management/configuration/seed
+                """.formatted(MANAGEMENT_OPENAPI_PATH, com.unfurl.fabric.deploy.DeploymentWorkspace.hash(MANAGEMENT_OPENAPI)));
+    }
+
+    /** Fixture API document: the export and seed status routes, each a protected GET (DCP HLD-C2 A.13 and A.16). */
+    private static final String MANAGEMENT_OPENAPI_PATH = "dcp/openapi/management.openapi.yaml";
+    private static final byte[] MANAGEMENT_OPENAPI = """
+            openapi: 3.1.0
+            info:
+              title: Management
+              version: 1.0.0
+            paths:
+              /management/configuration:
+                get:
+                  x-dcp-surface: configuration-export
+                  x-dcp-access: protected
+                  responses:
+                    "200":
+                      description: The authored configuration export envelope.
+              /management/configuration/seed:
+                get:
+                  x-dcp-surface: configuration-export
+                  x-dcp-access: protected
+                  responses:
+                    "200":
+                      description: What this start's seed did.
+            """.getBytes(StandardCharsets.UTF_8);
+
+    /** Fixture manifest: a claim without authored configuration. */
     private static String catalogManifestYaml(String name, String capability) {
+        return catalogManifestYaml(name, capability, "");
+    }
+
+    /** Fixture formatter: appends top-level keys to a claim, at the claim's own key indentation. */
+    private static String withClaimKeys(String claim, String keys) {
+        int lead = claim.length() - claim.stripLeading().length();
+        return keys.isEmpty() ? claim : claim + keys.indent(lead);
+    }
+
+    /** Fixture manifest: the claim with {@code claimExtra} (top-level claim keys) appended. */
+    private static String catalogManifestYaml(String name, String capability, String claimExtra) {
         return """
                 claim:
                 %s
@@ -2822,7 +3137,7 @@ class StudioCatalogServiceTest {
                     default_shape: IN_PROCESS_LIBRARY
                     supported_shapes: [IN_PROCESS_LIBRARY, CONTAINERIZED_SERVICE]
                     shape_runtime: {}
-                """.formatted(indent(validClaimYaml(name, capability), 2), name);
+                """.formatted(indent(withClaimKeys(validClaimYaml(name, capability), claimExtra), 2), name);
     }
 
     /**
@@ -2859,11 +3174,21 @@ class StudioCatalogServiceTest {
      * used by Studio admission.
      */
     private static byte[] jarWithManifest(Path dir, String manifestYaml) throws Exception {
+        return jarWithManifest(dir, manifestYaml, Map.of());
+    }
+
+    /** Fixture helper: as above, with further jar entries (for example the claim's pinned API documents). */
+    private static byte[] jarWithManifest(Path dir, String manifestYaml, Map<String, byte[]> entries) throws Exception {
         Path jar = dir.resolve("component-with-manifest.jar");
         try (JarOutputStream output = new JarOutputStream(Files.newOutputStream(jar))) {
             output.putNextEntry(new JarEntry("META-INF/unfurl-catalog.yaml"));
             output.write(manifestYaml.getBytes(StandardCharsets.UTF_8));
             output.closeEntry();
+            for (var entry : new java.util.TreeMap<>(entries).entrySet()) {
+                output.putNextEntry(new JarEntry(entry.getKey()));
+                output.write(entry.getValue());
+                output.closeEntry();
+            }
         }
         return Files.readAllBytes(jar);
     }

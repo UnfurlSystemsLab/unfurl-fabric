@@ -26,6 +26,15 @@ public final class DeploymentWorkspace {
     public static Path operation(Path stateRoot, String tenant, String environment, String id) {
         return environment(stateRoot, tenant, environment).resolve(UUID.fromString(id).toString());
     }
+    /**
+     * Deletes a temporary folder, deepest entries first, without following links out of it. A failure to delete is
+     * reported, never ignored. Shared by Studio's temporary folders and the command line's unpacked inputs.
+     */
+    public static void deleteTree(Path root) throws IOException {
+        try (var walk = Files.walk(root)) {
+            for (Path path : walk.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
+        }
+    }
     /** Refuses traversal and every symbolic path component before reading a shared artifact or credential. */
     public static Path confined(Path root, Path candidate) throws IOException {
         root = root.toAbsolutePath().normalize(); candidate = candidate.toAbsolutePath().normalize();

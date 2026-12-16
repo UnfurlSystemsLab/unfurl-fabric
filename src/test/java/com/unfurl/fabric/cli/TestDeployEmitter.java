@@ -44,6 +44,12 @@ final class TestDeployEmitter implements DeployEmitter {
             appendOption(content, "flowConfigPath");
             appendOption(content, "flowSecretsPath");
             appendOption(content, "trustKeysPath");
+            appendOption(content, "configurationPath");
+            // What the configuration export folder held while the emitter read it (it is deleted after the emit).
+            String configuration = config.target().options().get("configurationPath");
+            if (configuration != null) {
+                content.append("configurationManifest=").append(Files.isRegularFile(Path.of(configuration, "manifest.json"))).append('\n');
+            }
             // The operator mounts of declared services (emitter HLD-E §4.0d), in key order.
             config.target().options().keySet().stream().filter(key -> key.startsWith("serviceConfigPath.")
                     || key.startsWith("serviceSecretsPath.")).sorted().forEach(key -> appendOption(content, key));

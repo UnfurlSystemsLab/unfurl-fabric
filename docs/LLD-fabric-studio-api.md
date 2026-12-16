@@ -30,6 +30,10 @@ Inputs/outputs are retained per operation; preview directories are still deleted
 a stable tenant/environment project name, separate from Studio's development dependency project.
 States are QUEUED, RUNNING, SUCCEEDED, FAILED, UNKNOWN. Missing execution ownership after restart
 is UNKNOWN, not fabricated rollback or success. No automatic retry is performed after uncertainty.
+A journal transition replaces its file atomically (`StudioPrivateFiles.write`). On Windows that replace is refused
+with `AccessDeniedException` while a reader (the history route) has the file open, so a replacing write retries the
+same atomic move, every 10 ms for at most 2 seconds; a reader never sees a partial file, and a target that stays
+locked past the bound is still a failed write. A write that must not replace is never retried.
 History is deployment-operation evidence only, not observed resource health.
 
 The worker reruns real emit preflight and then invokes the installed target port. Compose uses the

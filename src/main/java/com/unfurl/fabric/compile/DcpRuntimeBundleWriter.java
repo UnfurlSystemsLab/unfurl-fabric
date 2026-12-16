@@ -53,13 +53,26 @@ public final class DcpRuntimeBundleWriter {
     public static final String ARTIFACT_DIRECTORY = "artifacts/sha256/";
     /** A named file that cannot be read from its provider's jar, or does not match its hash. */
     public static final String BUNDLE_ARTIFACT_UNAVAILABLE = "BUNDLE_ARTIFACT_UNAVAILABLE";
-    private final ObjectMapper claims = new ObjectMapper()
+    /** The bundle directory of provider claims, one {@code <slug>.claim.json} per claim. */
+    public static final String CLAIMS_DIRECTORY = "claims/";
+    private static final ObjectMapper CLAIMS = new ObjectMapper()
             .registerModule(new JavaTimeModule())
             .registerModule(new Jdk8Module())
             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
             .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
             .setSerializationInclusion(JsonInclude.Include.NON_NULL)
             .setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
+    private final ObjectMapper claims = CLAIMS;
+
+    /**
+     * Reads a bundled claim with the mapper that wrote it, so a reader of a retained bundle sees exactly the claim that was
+     * bundled (for example its authored-configuration declaration, DCP HLD-C2 A.16).
+     *
+     * @throws IOException when the bytes are not a claim
+     */
+    public static Claim readClaim(byte[] bytes) throws IOException {
+        return CLAIMS.readValue(bytes, Claim.class);
+    }
 
     /**
      * Writes the bundle.
@@ -111,7 +124,7 @@ public final class DcpRuntimeBundleWriter {
         groups.forEach((uriSlug, claimsByHash) -> claimsByHash.forEach((hash, claim) -> {
             // Slugs never contain a double hyphen, so this cannot alias another group's singleton filename.
             String suffix = claimsByHash.size() == 1 ? "" : "--" + slug(hash);
-            named.put("claims/" + uriSlug + suffix + ".claim.json", claim);
+            named.put(CLAIMS_DIRECTORY + uriSlug + suffix + ".claim.json", claim);
         }));
         return named;
     }

@@ -135,8 +135,9 @@ class FabricCliEmitInjectsRuntimePathsTest {
 
         var k8s = DeployCliSupport.withRuntimePaths(DeployCliSupport.loadTarget("k8s-dev"), dir.resolve("c.yaml"),
                 dir.resolve("p.yaml"), binding, bundle, dir.resolve("wf"), dir.resolve("foundry"), null, keys,
-                dir.resolve("fc"), dir.resolve("fs"), mounts);
+                dir.resolve("fc"), dir.resolve("fs"), mounts, dir.resolve("configuration"));
         assertThat(k8s.options())
+                .containsEntry("configurationPath", dir.resolve("configuration").toAbsolutePath().toString())
                 .containsEntry("runtimeBindingPath", binding.toAbsolutePath().toString())
                 .containsEntry("dcpRuntimeBundlePath", bundle.toAbsolutePath().toString())
                 .containsEntry("trustKeysPath", keys.toAbsolutePath().toString())
@@ -144,8 +145,49 @@ class FabricCliEmitInjectsRuntimePathsTest {
                 .doesNotContainKeys("serviceConfigPath.api-catalog", "fabricContractPath", "flowConfigPath", "flowWorkflowsPath");
 
         var local = DeployCliSupport.withRuntimePaths(DeployCliSupport.loadTarget("local"), dir.resolve("c.yaml"),
-                dir.resolve("p.yaml"), binding, bundle, null, null, null, keys, null, null, mounts);
+                dir.resolve("p.yaml"), binding, bundle, null, null, null, keys, null, null, mounts, null);
         assertThat(local.options()).containsEntry("serviceConfigPath.api-catalog", dir.toAbsolutePath().normalize().toString());
+    }
+
+    /**
+     * {@code --configuration <zip>} (HLD-authored-configuration-export section 11) is unpacked under the runtime-input
+     * bounds, threaded as {@code configurationPath} and deleted after the emit; an archive outside the bounds (here a file
+     * in a {@code secrets} folder) is refused as {@code CONFIGURATION_INVALID} before any target runs.
+     */
+    @Test
+    void localEmitUnpacksAConfigurationExport(@TempDir Path dir) throws Exception {
+        CliTestFixtures.SignedPaths paths = CliTestFixtures.compileAndSign(dir);
+        Path folder = com.unfurl.deploy.spi.ConfigurationExportFixture.export(dir.resolve("export"),
+                com.unfurl.deploy.spi.ConfigurationExportFixture.ROOT, java.util.List.of(com.unfurl.deploy.spi.ConfigurationExportFixture.Listed
+                        .of("urn:unfurl:foundry", "0.1.0", "agents/support-triage-1.json", "{}")));
+        java.util.TreeMap<String, byte[]> entries = new java.util.TreeMap<>();
+        try (var walk = Files.walk(folder)) {
+            for (Path file : walk.filter(Files::isRegularFile).toList()) {
+                entries.put(folder.relativize(file).toString().replace('\\', '/'), Files.readAllBytes(file));
+            }
+        }
+        Path zip = Files.write(dir.resolve("configuration-export.zip"), com.unfurl.fabric.deploy.ConfigurationExportBuilder.archive(entries));
+        Path out = dir.resolve("deploy");
+
+        CliTestFixtures.CliRun result = CliTestFixtures.run("emit", "--contract", paths.signed().toString(),
+                "--profile", paths.profile().toString(), "--target", "local", "--trust-keys", paths.trustKeys().toString(),
+                "--out", out.toString(), "--configuration", zip.toString());
+
+        assertThat(result.exitCode()).as(result.stderr()).isZero();
+        String artifact = Files.readString(out.resolve("local-compose-artifact.txt"));
+        java.util.regex.Matcher threaded = java.util.regex.Pattern.compile("configurationPath=([^\\r\\n,}]+)").matcher(artifact);
+        assertThat(threaded.find()).as(artifact).isTrue();
+        assertThat(artifact).as("the emitter read the unpacked export").contains("configurationManifest=true");
+        assertThat(Path.of(threaded.group(1).trim())).as("the unpacked export is deleted after the emit").doesNotExist();
+
+        entries.put("secrets/token", "x".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Path unsafe = Files.write(dir.resolve("unsafe.zip"), com.unfurl.fabric.deploy.ConfigurationExportBuilder.archive(entries));
+        CliTestFixtures.CliRun refused = CliTestFixtures.run("emit", "--contract", paths.signed().toString(),
+                "--profile", paths.profile().toString(), "--target", "local", "--trust-keys", paths.trustKeys().toString(),
+                "--out", dir.resolve("refused").toString(), "--configuration", unsafe.toString());
+        assertThat(refused.exitCode()).isNotZero();
+        assertThat(refused.stderr()).contains("CONFIGURATION_INVALID").contains("secrets folder");
+        assertThat(dir.resolve("refused/local-compose-artifact.txt")).doesNotExist();
     }
 
     /** {@code --catalog} feeds only the admitted-component overlay, so a plan that hosts nothing refuses it. */

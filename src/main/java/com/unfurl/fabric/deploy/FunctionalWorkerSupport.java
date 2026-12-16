@@ -53,48 +53,16 @@ public final class FunctionalWorkerSupport {
 
     /** Template Method shares provenance checks while reserving application requests for the explicitly effectful path. */
     private DeploymentAdapter.Result execute(DeploymentWorker.Invocation invocation, Path plan, JsonNode journal, boolean preflightOnly) throws Exception {
-        String sourceId = UUID.fromString(journal.path("sourceDeploymentId").asText()).toString();
-        Path source = DeploymentWorkspace.operation(root, invocation.scope().tenant(), invocation.scope().name(), sourceId);
-        DeploymentWorkspace.confined(root, source);
-        var sourceJournal = json.readTree(Files.readAllBytes(source.resolveSibling(sourceId + ".json")));
-        var retained = json.readTree(Files.readAllBytes(source.resolve("deployment-package.json")));
-        if (!sourceJournal.path("status").asText().equals("SUCCEEDED") || !sourceJournal.path("action").asText("APPLY").equals("APPLY")
-                || !sourceJournal.path("tenant").asText().equals(invocation.scope().tenant())
-                || !sourceJournal.path("environment").asText().equals(invocation.scope().name())
-                || !sourceJournal.path("contractHash").equals(journal.path("contractHash"))
-                || !sourceJournal.path("environmentHash").equals(journal.path("environmentHash"))
-                || !json.treeToValue(retained.path("target"), com.unfurl.deployment.policy.DeploymentTarget.class).equals(invocation.target())
-                || !retained.path("digest").asText().equals(DeploymentWorkspace.digest(source.resolve("out"))))
-            throw new SecurityException("Functional source provenance refused");
-        try (var journals = Files.list(source.getParent())) {
-            var latest = journals.filter(file -> file.getFileName().toString().matches("[0-9a-f-]{36}\\.json"))
-                    .map(file -> { try { return json.readTree(Files.readAllBytes(file)); } catch (java.io.IOException invalid) { throw new IllegalArgumentException("Deployment journal unavailable"); } })
-                    .filter(item -> item.path("action").asText("APPLY").equals("APPLY") && item.path("status").asText().equals("SUCCEEDED"))
-                    .max(Comparator.comparing(item -> java.time.Instant.parse(item.path("updatedAt").asText())));
-            if (latest.isEmpty() || !latest.get().path("id").asText().equals(sourceId)) throw new SecurityException("Functional source is superseded");
-        }
-        byte[] workload = Files.readAllBytes(plan.resolve("functional-suite.json"));
-        if (workload.length > 65536 || !DeploymentWorkspace.hash(workload).equals(journal.path("workloadSha256").asText()))
-            throw new SecurityException("Functional workload pin refused");
+        DeployedSource source = DeployedSource.verify(root, invocation, plan, journal, "functional-suite.json", 65536);
         var suite = json.copy().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                .readValue(workload, FunctionalTestRunner.Suite.class);
-        Set<String> services = new HashSet<>();
-        var yaml = new ObjectMapper(new com.fasterxml.jackson.dataformat.yaml.YAMLFactory());
-        if (invocation.target().kind().equals("local-compose")) yaml.readTree(Files.readAllBytes(plan.resolve("docker-compose.yaml"))).path("services").fieldNames().forEachRemaining(services::add);
-        else if (invocation.target().kind().equals("k8s")) {
-            try (var entries = yaml.readerFor(JsonNode.class).readValues(Files.readAllBytes(plan.resolve("manifests/unfurl-manifests.yaml")))) {
-                while (entries.hasNext()) { JsonNode item = (JsonNode) entries.next(); if (item != null && item.path("kind").asText().equals("Service")) services.add(item.at("/metadata/name").asText()); }
-            }
-        }
-        if (suite.cases().stream().anyMatch(test -> !services.contains(test.service()))) throw new SecurityException("Test alias must name a service in the retained deployment");
-        var baseline = json.readTree(Files.readAllBytes(source.resolve("worker-observed.json")));
-        if (!baseline.path("identity").isBoolean()) throw new SecurityException("Signed identity baseline unavailable");
-        boolean identity = baseline.path("identity").asBoolean();
+                .readValue(source.workload(), FunctionalTestRunner.Suite.class);
+        if (suite.cases().stream().anyMatch(test -> !source.services().contains(test.service()))) throw new SecurityException("Test alias must name a service in the retained deployment");
+        boolean identity = source.identity();
         var endpoints = endpoints(invocation.scope());
         var runner = new HttpFunctionalTestRunner(endpoints, credentials.resolve("test-principals"), identity);
         runner.validate(suite);
         String observed = observer.fingerprint(invocation.scope(), invocation.target(), plan);
-        if (!observed.equals(baseline.path("fingerprint").asText())) return refused("Deployment drifted from its successful APPLY baseline");
+        if (!observed.equals(source.baselineFingerprint())) return refused("Deployment drifted from its successful APPLY baseline");
         if (preflightOnly) return new DeploymentAdapter.Result(true, "Functional preflight passed; no requests sent", Map.of());
         Path cancelled = plan.getParent().resolve("functional-cancel");
         var result = runner.execute(suite, () -> Files.exists(cancelled));
@@ -111,15 +79,7 @@ public final class FunctionalWorkerSupport {
 
     /** Repository Adapter: configuration is operator-owned and scoped independently from controller and suite input. */
     private Map<String, HttpFunctionalTestRunner.Endpoint> endpoints(DeploymentWorker.Environment scope) throws Exception {
-        String setting = System.getProperty("unfurl.worker.functional.endpoints", System.getenv().getOrDefault("UNFURL_WORKER_FUNCTIONAL_ENDPOINTS", "{}"));
-        if (setting.length() > 65536) throw new IllegalArgumentException("Test binding configuration exceeds limit");
-        JsonNode node = json.readTree(setting.isBlank() ? "{}" : setting).path(scope.tenant()).path(scope.name());
-        Map<String, HttpFunctionalTestRunner.Endpoint> values = new TreeMap<>();
-        if (node.isMissingNode()) return values;
-        if (!node.isObject() || node.size() > 64) throw new IllegalArgumentException("Invalid test service bindings");
-        var fields = node.fields();
-        while (fields.hasNext()) { var field = fields.next(); values.put(field.getKey(), json.treeToValue(field.getValue(), HttpFunctionalTestRunner.Endpoint.class)); }
-        return values;
+        return WorkerServiceEndpoints.forScope(scope);
     }
 
     /** Refusal reports no fabricated assertion pass and no raw target data. */

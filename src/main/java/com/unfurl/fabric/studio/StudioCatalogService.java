@@ -165,7 +165,8 @@ public final class StudioCatalogService {
     /** Revision-checked access to {@link #environmentsByTenant}, with the save-time check. */
     private final StudioDeploymentEnvironments environments = new StudioDeploymentEnvironments(environmentsByTenant,
             this::persist, java.time.Clock.systemUTC(),
-            () -> new com.unfurl.deploy.core.EmitterBootstrap().installedTargetKinds());
+            () -> new com.unfurl.deploy.core.EmitterBootstrap().installedTargetKinds(),
+            this::configurationExportBindingProblem);
     /** The tenant's content-addressed jar store: admitted companions and admitted components' jars. */
     private final StudioCompanionStore companionStore;
     private final Map<String, Map<String, Need>> needsByTenant = new ConcurrentHashMap<>();
@@ -188,6 +189,8 @@ public final class StudioCatalogService {
     private final StudioDeploymentSecrets deploymentSecrets;
     private final StudioDeploymentOperations deploymentOperations;
     private final com.unfurl.fabric.deploy.StudioDeploymentWorkers deploymentWorkers;
+    /** Authored-configuration export (Fabric HLD-authored-configuration-export): the operation, the store and the records. */
+    private final StudioConfigurationExports configurationExports;
 
     /** Command DTO: clients pin both application and environment snapshots, and supply an idempotent operation UUID. */
     public record DeploymentRequest(String environment, String operationId, String contractHash, String environmentHash,
@@ -259,6 +262,8 @@ public final class StudioCatalogService {
                                         .anyMatch(child -> child.binding() != null && "identity-context".equals(child.binding().providerCapability()));
                                 StudioPrivateFiles.write(directory.resolve("functional-context.json"), StudioJson.mapper().writeValueAsBytes(Map.of("identity", identity)), false);
                             } catch (java.io.IOException invalid) { throw new IllegalStateException("Functional context could not be retained"); }
+                            // A delivered export's seed is observed after APPLY (fabric HLD-authored-configuration-export 9.3).
+                            StudioConfigurationExports.writeSeedRequest(directory, target);
                             StudioDeploymentOperations.retain(directory, target);
                             var result = new com.unfurl.fabric.deploy.StudioDeploymentApply().apply(adapter,
                                     request.operationId(), directory, target, normalizeTenant(tenant), request.environment(), deploymentSecrets);
@@ -367,6 +372,40 @@ public final class StudioCatalogService {
                 });
     }
 
+    /** Command DTO: the {@code CONFIGURATION_EXPORT} operation's UUID (LLD-fabric-studio-api, Authored configuration export). */
+    public record ConfigurationExportRequest(String operationId) {}
+
+    /**
+     * Command Facade: exports the authored configuration of an environment's current successful deployment as a tenant
+     * runtime input (Fabric HLD-authored-configuration-export section 7); the operation runs on the execution worker.
+     */
+    public Object startConfigurationExport(String tenant, String environment, String deploymentId, ConfigurationExportRequest request) {
+        tenant = normalizeTenant(tenant);
+        environments.find(tenant, environment).orElseThrow(() -> new IllegalArgumentException("Unknown environment"));
+        return configurationExports.start(tenant, environment, deploymentId,
+                new StudioConfigurationExports.ExportRequest(request == null ? null : request.operationId()));
+    }
+
+    /** Strategy implementation for environment save: the check of a bound configuration export (HLD section 8). */
+    private Optional<String> configurationExportBindingProblem(String tenant, String option, String value) {
+        return configurationExports.bindingProblem(tenant, option, value);
+    }
+
+    /** Query Facade: the tenant's stored configuration exports, newest first. */
+    public Object configurationExports(String tenant) {
+        return configurationExports.list(normalizeTenant(tenant));
+    }
+
+    /** Query Facade: one stored configuration export's record; another tenant's reference is unknown here. */
+    public Object configurationExport(String tenant, String reference) {
+        return configurationExports.get(normalizeTenant(tenant), reference);
+    }
+
+    /** Query Facade: one stored configuration export's ZIP, verified against its reference. */
+    public byte[] configurationExportContent(String tenant, String reference) {
+        return configurationExports.content(normalizeTenant(tenant), reference);
+    }
+
     /** Cancellation requests are scoped and durable; already completed request effects remain the application's responsibility. */
     public Object cancelFunctionalTests(String tenant, String environment, String id) {
         environments.find(normalizeTenant(tenant), environment).orElseThrow(() -> new IllegalArgumentException("Unknown environment"));
@@ -406,6 +445,7 @@ public final class StudioCatalogService {
         this.deploymentOperations = new StudioDeploymentOperations(store);
         this.deploymentRuntimeInputs = new FileDeploymentRuntimeInputs(store);
         this.deploymentWorkers = com.unfurl.fabric.deploy.StudioDeploymentWorkers.configured(store == null ? null : store.path().toAbsolutePath().getParent());
+        this.configurationExports = new StudioConfigurationExports(store, deploymentOperations, deploymentWorkers, deploymentRuntimeInputs, this::studioSigner);
         if (store != null) {
             StudioStateStore.State state = store.load();
             state.entriesByTenant().forEach((tenant, entries) ->
