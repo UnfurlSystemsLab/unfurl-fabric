@@ -1292,6 +1292,42 @@ The worker resolves platform service aliases and credentials, observes deploymen
 bounded HTTP assertions behind the neutral FunctionalTestRunner port. No health-check substitution,
 raw response disclosure, arbitrary executable upload or automatic replay is allowed.
 
+## Authored configuration export [proposed]
+
+Design: `HLD-authored-configuration-export.md`. The worker operation is unfurl-deployment `LLD-deployment-lifecycle`,
+D-CX; the claim declaration is DCP HLD-C2 A.16.
+
+| Method | Route | Body | Response |
+|---|---|---|---|
+| `POST` | `/studio/tenants/{tenantId}/deployment-environments/{environment}/deployments/{deploymentId}/configuration-exports` | `{operationId}` (UUID) | `202` the `CONFIGURATION_EXPORT` operation |
+| `GET` | `/studio/tenants/{tenantId}/configuration-exports` | | the tenant's export records, newest first |
+| `GET` | `/studio/tenants/{tenantId}/configuration-exports/{reference}` | | one record, with its manifest summary |
+| `GET` | `/studio/tenants/{tenantId}/configuration-exports/{reference}/content` | | the ZIP, `application/zip` |
+
+- **Authorization.** The same operator authorization as deployment, in both identity paths. `{reference}` is the
+  export's `sha256:<hex>` runtime-input reference; another tenant's reference answers `404`, as for runtime inputs.
+- **The operation.** It follows D-FT's rules for its source (a current successful `APPLY`), pinning, idempotency (one
+  `operationId` with a different source is `409`) and environment serialization. A read changes nothing, so lost
+  contact fails the operation instead of leaving it UNKNOWN (D-CX). Its history type is `CONFIGURATION_EXPORT`. A result carries the HLD's code (section 7.3), the reference when stored, and
+  per component `{claimUri, claimVersion, state, files, bundleDigest, code, detail}` with `state` one of `INCLUDED`,
+  `NOT_DECLARED` and `FAILED`.
+- **Building the export (`ConfigurationExportBuilder`, Builder).** Shared by Studio and `fabric emit --configuration`'s
+  checks. It validates each envelope against HLD section 5.1 and the declaring claim, writes the manifest in DCP's
+  canonical JSON, signs it with the signer that signed the deployment's contract (none when the contract is unsigned),
+  and writes the deterministic ZIP of section 5.3. The ZIP is stored through `DeploymentRuntimeInputs` and so obeys every
+  runtime-input bound and the `secrets` folder refusal.
+- **Records.** One immutable record per stored export in the tenant's Studio state: `{reference, manifestSha256,
+  contractHash, source: {environment, deploymentId}, components, notExportable, createdAt}`. Records, like compile
+  records, are facts of this Studio: an assembly snapshot never carries them in.
+- **Binding.** `configurationPath` is an operator path option, so an environment binds an export as
+  `runtimeInput.configurationPath`. It is a composition-part input, so `EmitTargetInputs` threads it on `k8s` too. Environment save and emit check the export (HLD section 8):
+  `CONFIGURATION_INVALID`, `CONFIGURATION_CONTRACT_MISMATCH` (emit, against the contract being emitted),
+  `CONFIGURATION_COMPONENT_NOT_DEPLOYED` and `CONFIGURATION_TARGET_UNSUPPORTED`. Each problem names the export reference
+  and, where one applies, the component.
+- **Seed observations.** After an `APPLY`, the seed state each component reports in its readiness report (HLD section
+  9.3) is recorded in the operation's observations as `configurationSeed.<service>`, with the state and the bundle
+  digest, never a file's content.
+
 ## Deployment recovery and admission invariants
 Preparation exceptions before the durable execution-boundary marker are FAILED; exceptions after dispatch remain UNKNOWN. INSPECT provides observations, never silently clears uncertainty. An authorized operator can explicitly acknowledge an UNKNOWN operation through POST deployment-environments/{env}/deployments/{id}/reconcile with acknowledgeEffects=true and a nonblank bounded reason. Under the environment lock, reconcile first reads durable worker evidence; unresolved uncertainty is retained in observations while the operation becomes FAILED, permitting a consciously chosen new operation without automatic replay. The UI requires explicit acknowledgment and a reason.
 Preview emission never enables deploy-only runtime packaging or Kubernetes ownership preparation. Runtime-input references needed by renderers may be materialized for preview, but operator directories are not snapshotted. Release forks reuse admission preparation and catalog version recording inside the same rollback boundary. Environment save validates numeric rollout timeouts in 1..600. Scoped identity and Compose project derivation share one helper.

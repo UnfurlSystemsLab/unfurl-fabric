@@ -89,6 +89,10 @@ apply. Provisioning never starts workloads; runtime apply remains the deploy-emi
    artifact. [proposed] Studio and the CLI (`sign --dcp-runtime-bundle`) share one writer for the DCP runtime bundle of
    individually frozen child contracts (`HLD-in-process-component-hosting.md` §7).
 9. Verification checks signature, catalog drift, and trust keys.
+10. [proposed] Export can also carry the configuration a deployment's components authored through their own UIs
+    (for example Foundry's created agents): read from a deployment through the components' own API, stored as a signed,
+    hash-pinned configuration export beside the contract, and seeded by each component at its first start. Design:
+    `HLD-authored-configuration-export.md`.
 
 ## Studio Flow
 
