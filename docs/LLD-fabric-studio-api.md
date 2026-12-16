@@ -35,7 +35,15 @@ History is deployment-operation evidence only, not observed resource health.
 The worker reruns real emit preflight and then invokes the installed target port. Compose uses the
 existing scoped secret bridge. Other targets refuse required application secrets until a target
 secret-delivery adapter is configured; credential references alone do not establish provisioning.
-No raw process output or exception detail is returned to the browser. This embedded executor does
+No raw process output or exception detail is returned to the browser. A failed target apply's message is
+`Target APPLY failed: <reasons>; inspect owned resources before retrying`, where the reasons are the target's
+`ApplyFailureReason`s (unfurl-deploy-emitter build spec, `ComposeApplier`, *Failure diagnosis*), for example
+`PORT_IN_USE: service foundry cannot publish 127.0.0.1:17979, which is already in use`. The target (embedded or a
+worker) returns them as `failure:<n>` observations; Studio keeps only those whose key is `failure:<1..999>` and whose
+value re-parses as an `ApplyFailureReason`, renumbered in order and at most 8, and drops any other value under that
+prefix, from the message and from the operation's observations alike. Without one the message stays the generic
+`Target APPLY failed; inspect owned resources before retrying`. Lifecycle actions use the same rule with their own
+action name. This embedded executor does
 not implement cancellation, health inspection, lifecycle removal or performance tests.
 
 ### Platform execution workers
