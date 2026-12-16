@@ -69,10 +69,11 @@ A component's claim declares that it can export and seed authored configuration:
 authored_configuration:          # A.16, optional
   format: foundry-authored@1     # required: the component's format name and major version; opaque to Fabric
   export_path: /management/configuration   # required: a GET operation of the component's own api_documents (A.13)
+  seed_status_path: /management/configuration/seed   # required: a GET operation answering what this start seeded (9.3)
 ```
 
-- `export_path` must be a `GET` operation in one of the component's `api_documents`, with `x-dcp-access: protected`:
-  authored configuration is never public. Which permission the route requires is the component's own authorization
+- `export_path` and `seed_status_path` must each be a `GET` operation in one of the component's `api_documents`, with
+  `x-dcp-access: protected`, and they differ: authored configuration and its seed are never public. Which permission the route requires is the component's own authorization
   (Foundry: `foundry.configuration.export`), as for every protected product route.
 - Declaring it is a promise of both halves: the component serves the export envelope (section 5.1) on that route, and
   at start it seeds from the files in its composition part (section 9).
@@ -91,8 +92,8 @@ authored_configuration:          # A.16, optional
   "format": "foundry-authored@1",
   "tenant": "acme",
   "files": [
-    { "path": "agents/support-triage@1.json", "sha256": "<64 lower-case hex>", "content_base64": "<base64>" },
-    { "path": "compositions/escalation@2.json", "sha256": "<hex>", "content_base64": "<base64>" }
+    { "path": "agents/support-triage-1.json", "sha256": "<64 lower-case hex>", "content_base64": "<base64>" },
+    { "path": "compositions/escalation-2.json", "sha256": "<hex>", "content_base64": "<base64>" }
   ]
 }
 ```
@@ -103,7 +104,8 @@ Rules, checked by Fabric when it receives the envelope:
 - `format` equals the claim's `authored_configuration.format`.
 - `tenant` equals the tenant the request was made for (section 7.2).
 - `files` is sorted by `path` in code-unit order, with no duplicates. It may be empty: nothing is authored.
-- A `path` is relative and made of `/`-separated segments matching `[A-Za-z0-9._@-]+`, none of them `.` or `..`, and
+- A `path` is relative and made of `/`-separated segments matching `[A-Za-z0-9._-]+` (the entry-name rule of a runtime
+  input, D-SEQ, which the export becomes), none of them `.` or `..`, and
   no segment named `secrets` in any letter case. At most 32 segments and 512 characters.
 - Each file's `sha256` is the SHA-256 of its decoded bytes.
 - At most 5000 files. The response is at most 16 MiB, the bound of a runtime input archive.
@@ -115,8 +117,8 @@ Fabric turns the envelopes of one deployment into a **configuration export**: a 
 
 ```
 manifest.json                              # the signed manifest (5.4)
-components/c1/agents/support-triage@1.json # the files of the first component, by its envelope path
-components/c1/compositions/escalation@2.json
+components/c1/agents/support-triage-1.json # the files of the first component, by its envelope path
+components/c1/compositions/escalation-2.json
 components/c2/...
 ```
 
@@ -126,8 +128,9 @@ components/c2/...
 
 - **Manifest bytes.** DCP's canonical JSON, the form frozen contracts are signed over: UTF-8, object keys sorted by
   code unit, no insignificant whitespace, `snake_case` names, and integers without a fraction or exponent.
-- **ZIP bytes.** Entries in code-unit order of their names, every timestamp `1980-01-01T00:00:00`, no extra fields, no
-  comments, DEFLATE at level 9, and no directory entries. The same manifest and files therefore give the same archive,
+- **ZIP bytes.** Entries in code-unit order of their names, every timestamp `1980-01-01T00:00:02` as a DOS local time
+  (the earliest that needs no extended-timestamp field: `00:00:00` is the DOS value ZIP writers reserve for "before
+  1980" and record with one), no extra fields, no comments, DEFLATE at level 9, and no directory entries. The same manifest and files therefore give the same archive,
   and the same runtime-input reference.
 - **Component bundle digest.** The SHA-256 of the canonical bytes of the component's manifest entry. It identifies a
   component's configuration independently of where it was read from, and it is what a seed records (section 9.2).
@@ -147,7 +150,7 @@ components/c2/...
         "claim_uri": "urn:unfurl:foundry",
         "claim_version": "0.1.0",
         "format": "foundry-authored@1",
-        "files": [ { "path": "agents/support-triage@1.json", "sha256": "<hex>", "size": 1832 } ]
+        "files": [ { "path": "agents/support-triage-1.json", "sha256": "<hex>", "size": 1832 } ]
       }
     ],
     "not_exportable": [ { "claim_uri": "urn:unfurl:flow", "claim_version": "0.1.0", "reason": "NOT_DECLARED" } ]
@@ -156,13 +159,20 @@ components/c2/...
 }
 ```
 
-- `contract_hash` is the canonical hash of the compiled contract the source deployment runs (the signer's form,
-  LLD-fabric-studio-api *Compile records*).
+- `contract_hash` is the SHA-256, lower-case hex, of the canonical bytes of the DCP root contract the source
+  deployment runs: the bytes its signature covers, `signed_contract.canonical_bytes` of `contracts/root.frozen.json` in
+  its DCP runtime bundle (`ConfigurationManifestCodec.rootContractHash`). It is not the hash of the file: the file also
+  holds the signature, and an ECDSA signature differs every time the root is signed, so two emits of one compile, or
+  the same contract signed again by another Studio, have different files but one contract. It is the hash every party
+  can compute: Fabric from the deployment's retained bundle, the emitter from the bundle it delivers, and the component
+  from the root it verified (`VerifiedComposition.root()`). Every emit of one compile has the same `contract_hash`; a
+  recompile that changes the contract has a new one.
 - `components` is ordered by `claim_uri`, then `claim_version`. `not_exportable` lists, in the same order, every
   component of the deployment whose claim does not declare A.16, so the operator sees what was not carried.
 - `signature` is the `SignedContract` (DCP `trust`) of the manifest's canonical bytes, made by the signer that signed the
-  contract. It is absent exactly when the contract was compiled unsigned, and a component then accepts the manifest
-  under the same rule under which it accepts its unsigned composition.
+  deployment's contracts. It is always present: a deployment always runs a signed composition, because a host verifies
+  every contract's signature (`VerifiedContracts`), and the component verifies the manifest with the same trust keys
+  and `OfflineContractVerifier`.
 
 ## 6. Where an export is made, kept and used
 
@@ -250,9 +260,13 @@ sequenceDiagram
 - **Checks at environment save and emit.** The manifest must parse and its files must match their hashes
   (`CONFIGURATION_INVALID`). Its `contract_hash` must equal the contract being emitted
   (`CONFIGURATION_CONTRACT_MISMATCH`, naming both hashes: the operator exports again from a deployment of the new
-  contract). Every component it lists must be in the emitted plan and rendered with a composition part
-  (`CONFIGURATION_COMPONENT_NOT_DEPLOYED`, or `CONFIGURATION_TARGET_UNSUPPORTED` when the target cannot deliver that
-  component's part, section 9.4).
+  contract). Every component it lists must be in the contract's plan (`CONFIGURATION_COMPONENT_NOT_DEPLOYED`), and
+  each one a target emits must be rendered there with a composition part (`CONFIGURATION_TARGET_UNSUPPORTED` when the
+  target cannot deliver that component's part, section 9.4). The manifest names components by claim; the plan, by
+  artifact coordinates. The compiled contract's child contracts join them: a child whose provider party is the listed
+  claim carries its plan entry's coordinates in `metadata.extensions.artifactCoordinates`, the rule
+  `SelectedCatalogEntries.forContract` already uses. In a stitched emit, a component another target emits is that
+  target's to deliver.
 
 ## 9. Delivering and seeding
 
@@ -298,8 +312,26 @@ A component that finds `configuration/manifest.json` in its composition part, af
 
 The component reports the seed in its readiness report and in a startup log line, with the state, the bundle digest
 and, for `NOT_APPLIED_STORE_NOT_EMPTY`, the digest recorded earlier. `NOT_APPLIED_STORE_NOT_EMPTY` is a degraded
-check: visible, and it does not hold readiness, because the live configuration is valid and authoritative. Studio
-shows the state with the deployment's observations.
+check: visible, and it does not hold readiness, because the live configuration is valid and authoritative.
+
+It also answers the same facts at its A.16 `seed_status_path`, in DCP's standard shape (`{state, bundle_digest,
+recorded_digest}`), and that is how Studio observes the seed:
+- **Request.** When an emit delivers an export, Studio writes `configuration-seed-request.json` into the plan before it
+  is pinned: one entry per component the export lists and this target delivered, with its emitted service and its
+  `seed_status_path`, in the D-CX request shape. A plan without an export has none.
+- **Read.** After a successful `APPLY` of a plan with a request, the execution worker reads each route once, with
+  D-CX's endpoint mapping, identity rule, no redirects and no retries, and a 4 KiB body bound. The component seeds
+  before it opens its server, so any answer is final.
+- **Observations.** Each component becomes `configurationSeed.<service>` (the state), with
+  `configurationSeed.<service>.bundleDigest` and `.recordedDigest` when present. A route that cannot be read, or
+  answers outside the shape, is `UNOBSERVED` with `configurationSeed.<service>.reason`: the D-CX answer code
+  (`UNMAPPED`, `UNAUTHORIZED`, `HTTP_STATUS`, `UNREACHABLE`, `TOO_LARGE`, `TIMEOUT`), `INVALID` for an answer outside
+  the shape, or `NO_PRINCIPAL` when identity is in the contract and the platform binds no export principal for the
+  service (nothing is sent). An apply Studio runs without an execution worker records `UNOBSERVED`, reason
+  `NO_WORKER`: only a worker holds the endpoint mapping. A request the worker cannot read, or one naming a service
+  the plan did not emit, is the single observation `configurationSeed` = `REQUEST_INVALID` (it never collides with a
+  service's keys, which always have a suffix). Observing never changes the apply's result.
+- Studio shows the state with the deployment's observations.
 
 ### 9.4 Targets
 
@@ -307,6 +339,7 @@ shows the state with the deployment's observations.
 |---|---|
 | `local-compose` | supported: the part's read-only folder |
 | `k8s`, generic declared parts | supported: the part's ConfigMaps |
+| `remote` | **none.** It renders no composition parts, so any export fails its emit with `CONFIGURATION_TARGET_UNSUPPORTED`. |
 | `k8s`, Foundry | **not yet.** Foundry's composition part is Compose-only (HLD-E §4.0d: a Kubernetes Foundry runs from its image's defaults). Emit refuses with `CONFIGURATION_TARGET_UNSUPPORTED`, naming Foundry, until the separate design that delivers Foundry's deployment root and part on Kubernetes lands. It is never emitted without the configuration. |
 
 ## 10. Identity, both paths
@@ -316,11 +349,14 @@ shows the state with the deployment's observations.
 | Export call | authenticated with the worker's bound token; the component authorizes the protected route with its own permission for the tenant | unauthenticated on the trusted network; the operation records the absence |
 | Studio routes | operator authorization, as deployment | the same routes, unauthenticated, as today |
 | Seeding | local to the component, no call; the manifest's signature is checked as the contract's | the same |
+| Seed status read | authenticated with the worker's bound token, as the export call | unauthenticated on the trusted network, as the export call |
 
 ## 11. Command line, and what is out of scope
 
-- **Command line.** `fabric emit --configuration <zip>` passes an export to the emitter as `configurationPath`, with the
-  checks of section 8. Studio and the command line share the manifest builder and the checks, and Studio never invokes
+- **Command line.** `fabric emit --configuration <zip>` (and `fabric deploy`, single target or stitched) unpacks the
+  export into a private temporary folder under the runtime-input bounds Studio stores it under
+  (`RuntimeInputArchive`), passes it to the emitter as `configurationPath` with the checks of section 8, and deletes the
+  folder after the emit: the emitted plan holds the delivered copy. Studio and the command line share the manifest builder and the checks, and Studio never invokes
   the command line.
 - **Out of scope:**
   - deployment environments and their deployment values (decision 1);
