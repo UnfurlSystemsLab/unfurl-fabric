@@ -21,7 +21,7 @@ import java.util.Set;
 
 /**
  * Validates a proposed set of catalog entries against a {@link Need}. Required capabilities,
- * required dependencies, refusal alignment and binding compatibility are <i>gates</i>;
+ * required dependencies, refusal alignment, binding compatibility and one component per identity are <i>gates</i>;
  * a candidate either passes all of them or it fails validation entirely.
  *
  * <p>Refusal alignment semantics (per architectural feedback): a refusal becomes
@@ -57,8 +57,43 @@ public final class CandidateValidator {
         boolean deps = checkRequiredDependencies(entries, need, conflicts);
         boolean refusals = checkRefusalAlignment(entries, need, conflicts);
         boolean bindings = checkBindingCompatibility(entries, need, conflicts);
+        boolean identities = checkUniqueIdentities(entries, conflicts);
 
-        return new CandidateValidity(requiredCaps, versions, deps, refusals, bindings, conflicts);
+        return new CandidateValidity(requiredCaps, versions, deps, refusals, bindings, identities, conflicts);
+    }
+
+    /**
+     * Gate: no two selected components claim one identity (DCP HLD-C2 A.2). Components are grouped by their claim's
+     * {@code identity.uri}, whatever their versions or artifacts; each group of more than one distinct artifact is an
+     * {@link Conflict.IdentityConflict} naming every member, so no member is silently dropped. Entries for the same
+     * artifact (the same coordinates and SHA-256, catalog aliases of one pinned jar) are one component, not a conflict.
+     *
+     * @param entries   the entries.
+     * @param conflicts sink for {@link Conflict.IdentityConflict}s, one per shared identity, in identity order.
+     * @return true iff every selected component claims a different identity.
+     */
+    static boolean checkUniqueIdentities(List<CatalogEntry> entries, List<Conflict> conflicts) {
+        // Per identity: each distinct artifact (coordinates and full hash) and how the conflict names it.
+        Map<URI, Map<String, String>> artifactsByIdentity = new java.util.TreeMap<>();
+        for (CatalogEntry e : entries) {
+            if (e.claimDescriptor().claim().identity() == null || e.claimDescriptor().claim().identity().uri() == null) continue;
+            artifactsByIdentity.computeIfAbsent(e.claimDescriptor().claim().identity().uri(), ignored -> new LinkedHashMap<>())
+                    .putIfAbsent(e.artifact().coordinates() + "@" + e.artifact().sha256(), componentLabel(e));
+        }
+        boolean unique = true;
+        for (Map.Entry<URI, Map<String, String>> group : artifactsByIdentity.entrySet()) {
+            if (group.getValue().size() < 2) continue;
+            conflicts.add(new Conflict.IdentityConflict(group.getKey().toString(),
+                    group.getValue().values().stream().sorted().toList()));
+            unique = false;
+        }
+        return unique;
+    }
+
+    /** A component as an identity conflict names it: coordinates alone can repeat, so the artifact hash tells builds apart. */
+    private static String componentLabel(CatalogEntry entry) {
+        String sha = entry.artifact().sha256() == null ? "" : entry.artifact().sha256().replaceFirst("^sha256:", "");
+        return entry.artifact().coordinates() + (sha.isEmpty() ? "" : " (sha256:" + sha.substring(0, Math.min(12, sha.length())) + ")");
     }
 
     /**

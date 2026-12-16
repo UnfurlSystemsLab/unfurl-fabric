@@ -1297,6 +1297,11 @@ public final class StudioCatalogService {
                     "The selected component is not currently admitted for this tenant.",
                     List.of(selected.catalogEntryId()));
         }
+        Optional<StudioIntentResponse> identityConflict = rejectIdentityConflict(tenant, selectedCatalogEntryIds(session),
+                "ADD_COMPONENT", Map.of("catalogEntryId", selected.catalogEntryId()), entries);
+        if (identityConflict.isPresent()) {
+            return identityConflictGap(session.sessionId(), identityConflict.get(), selected.catalogEntryId());
+        }
         if (safe.conversation().isEmpty()) {
             warnings.add("proposal generated from a single prompt; review before accepting");
         }
@@ -1392,7 +1397,7 @@ public final class StudioCatalogService {
                     result.errorMessage() == null ? "the authoring agent could not respond." : result.errorMessage(),
                     List.of());
         }
-        return mapAuthoringOutput(tenant, session.sessionId(), result.output(), entries);
+        return mapAuthoringOutput(tenant, session.sessionId(), result.output(), entries, selectedCatalogEntryIds(session));
     }
 
     /**
@@ -1688,6 +1693,11 @@ public final class StudioCatalogService {
                     session.sessionId(),
                     "The selected component is not currently admitted for this tenant.",
                     List.of(selected.get().catalogEntryId()));
+        }
+        Optional<StudioIntentResponse> identityConflict = rejectIdentityConflict(tenant, selectedCatalogEntryIds(session),
+                "ADD_COMPONENT", Map.of("catalogEntryId", selected.get().catalogEntryId()), entries);
+        if (identityConflict.isPresent()) {
+            return identityConflictGap(session.sessionId(), identityConflict.get(), selected.get().catalogEntryId());
         }
         String capability = firstOfferedCapability(selected.get()).orElse(slug(selected.get().catalogEntryId()).replace('-', '.'));
         Map<String, Object> addIntent = new LinkedHashMap<>();
@@ -2249,7 +2259,8 @@ public final class StudioCatalogService {
             String tenant,
             String sessionId,
             Map<String, Object> output,
-            List<StudioVisualCatalogEntry> selectedCatalogEntries
+            List<StudioVisualCatalogEntry> selectedCatalogEntries,
+            java.util.Collection<String> draftEntryIds
     ) {
         String kind = String.valueOf(output.getOrDefault("kind", "clarify"));
         String message = output.get("assistantMessage") == null ? "" : String.valueOf(output.get("assistantMessage"));
@@ -2261,13 +2272,17 @@ public final class StudioCatalogService {
                         selectedCatalogEntries,
                         asListOfMap(proposalMap.get("intents")));
                 // Grounding guard: Fabric re-validates every proposed component against the admitted
-                // catalog, regardless of what the agent/tools produced. An unadmitted component is a gap.
+                // catalog, regardless of what the agent/tools produced. An unadmitted component is a gap, and so is a
+                // second component of an identity the draft holds as the proposal's earlier intents leave it
+                // (DCP HLD-C2 A.2).
+                LinkedHashSet<String> proposedDraft = new LinkedHashSet<>(draftEntryIds == null ? List.of() : draftEntryIds);
                 for (Map<String, Object> intent : intents) {
                     String type = canonicalStudioIntentType(
                             intent.get("type") == null ? "ADD_COMPONENT" : String.valueOf(intent.get("type")));
                     String key = catalogEntryIntentKey(type);
                     Object entryId = key.isBlank() ? null : intent.get(key);
                     if (entryId == null) {
+                        applyMembership(proposedDraft, type, intent);
                         continue;
                     }
                     Optional<StudioIntentResponse> rejection = rejectIntentAgainstCatalog(
@@ -2279,6 +2294,12 @@ public final class StudioCatalogService {
                                         + rejection.get().reason() + ": " + rejection.get().details(),
                                 List.of(String.valueOf(entryId)));
                     }
+                    Optional<StudioIntentResponse> identityConflict = rejectIdentityConflict(
+                            tenant, proposedDraft, type, intent, selectedCatalogEntries);
+                    if (identityConflict.isPresent()) {
+                        return identityConflictGap(sessionId, identityConflict.get(), String.valueOf(entryId));
+                    }
+                    applyMembership(proposedDraft, type, intent);
                 }
                 StudioAuthoringProposal proposal = new StudioAuthoringProposal(
                         needsYaml,
@@ -2559,6 +2580,8 @@ public final class StudioCatalogService {
             warnings.add(missingEntryWarning(session.tenantId(), missing));
         }
         for (String drifted : draft.drifted()) warnings.add(driftWarning(drifted));
+        // A draft that already holds two components of one identity (DCP HLD-C2 A.2) draws both and names them.
+        warnings.addAll(identityConflictWarnings(session.tenantId(), draft.present()));
         return dynamicDcpProjectionForEntries(session.tenantId(), session.assemblyId(), draft.present(), warnings);
     }
 
@@ -4114,6 +4137,14 @@ public final class StudioCatalogService {
         if (rejection.isPresent()) {
             return rejection.get();
         }
+        // One component per identity (DCP HLD-C2 A.2): a second component of an identity the draft holds is refused here,
+        // when it is added, rather than at compile or when the host refuses its contracts.
+        Optional<StudioIntentResponse> identityConflict = rejectIdentityConflict(current.tenantId(),
+                selectedCatalogEntryIds(current), request.type, payload,
+                entriesByTenant.computeIfAbsent(normalizeTenant(current.tenantId()), this::catalogEntries));
+        if (identityConflict.isPresent()) {
+            return identityConflict.get();
+        }
         String candidateId = candidateAfterIntent(current.currentCandidateId(), request, payload);
         StudioIntentRecord record = new StudioIntentRecord(
                 revision,
@@ -5058,6 +5089,11 @@ public final class StudioCatalogService {
             diagnostics.add(new StudioDcpDiagnostic("ERROR", "CATALOG_ENTRY_MISSING", "draft[" + missing + "]",
                     missingEntryWarning(tenant, missing)));
         }
+        // Two components of one identity are named the same way, so the operator can keep one (DCP HLD-C2 A.2).
+        for (String conflict : identityConflictWarnings(tenant, draftEntries(session).present())) {
+            diagnostics.add(new StudioDcpDiagnostic("ERROR", com.unfurl.fabric.matcher.Conflict.IdentityConflict.CODE,
+                    "draft", conflict));
+        }
         Map<java.net.URI, String> providerNodes = new LinkedHashMap<>();
         nodes.forEach(node -> {
             if (node.claim().identity() != null && node.claim().identity().uri() != null) {
@@ -5397,25 +5433,148 @@ public final class StudioCatalogService {
     private LinkedHashSet<String> selectedCatalogEntryIds(StudioDraftSession session) {
         LinkedHashSet<String> selected = new LinkedHashSet<>();
         for (StudioIntentRecord intent : session.intentLog()) {
-            Map<String, Object> payload = intent.payload();
-            if ("ADD_COMPONENT".equals(intent.type())) {
-                addIfPresent(selected, stringValue(payload.get("catalogEntryId"), ""));
-            }
-            if ("REMOVE_COMPONENT".equals(intent.type())) {
-                String catalogEntryId = stringValue(payload.get("catalogEntryId"), "");
-                String componentId = stringValue(payload.get("componentId"), "");
-                selected.remove(catalogEntryId.isBlank() ? catalogEntryIdFromComponentId(componentId) : catalogEntryId);
-            }
-            if ("REPLACE_COMPONENT".equals(intent.type())) {
-                String oldCatalogEntryId = stringValue(payload.get("oldCatalogEntryId"), "");
-                String oldComponentId = stringValue(payload.get("oldComponentId"), "");
-                selected.remove(oldCatalogEntryId.isBlank()
-                        ? catalogEntryIdFromComponentId(oldComponentId)
-                        : oldCatalogEntryId);
-                addIfPresent(selected, stringValue(payload.get("newCatalogEntryId"), ""));
-            }
+            applyMembership(selected, intent.type(), intent.payload());
         }
         return selected;
+    }
+
+    /**
+     * Projector step: applies one membership intent ({@code ADD_COMPONENT}, {@code REMOVE_COMPONENT} or
+     * {@code REPLACE_COMPONENT}) to a draft's catalog-entry ids; other intents change nothing. The one replay rule for a
+     * stored draft and for a proposal's intents checked in order.
+     */
+    private void applyMembership(LinkedHashSet<String> selected, String type, Map<String, Object> payload) {
+        if ("ADD_COMPONENT".equals(type)) {
+            addIfPresent(selected, stringValue(payload.get("catalogEntryId"), ""));
+        }
+        if ("REMOVE_COMPONENT".equals(type)) {
+            String catalogEntryId = stringValue(payload.get("catalogEntryId"), "");
+            String componentId = stringValue(payload.get("componentId"), "");
+            selected.remove(catalogEntryId.isBlank() ? catalogEntryIdFromComponentId(componentId) : catalogEntryId);
+        }
+        if ("REPLACE_COMPONENT".equals(type)) {
+            selected.remove(replacedCatalogEntryId(payload));
+            addIfPresent(selected, stringValue(payload.get("newCatalogEntryId"), ""));
+        }
+    }
+
+    /** The catalog entry a {@code REPLACE_COMPONENT} removes: named directly, or through its component id. */
+    private String replacedCatalogEntryId(Map<String, Object> payload) {
+        String oldCatalogEntryId = stringValue(payload.get("oldCatalogEntryId"), "");
+        return oldCatalogEntryId.isBlank()
+                ? catalogEntryIdFromComponentId(stringValue(payload.get("oldComponentId"), ""))
+                : oldCatalogEntryId;
+    }
+
+    /**
+     * Specification (DCP HLD-C2 A.2, one component per identity): refuses an {@code ADD_COMPONENT}, or the new entry of a
+     * {@code REPLACE_COMPONENT}, whose claim has the {@code identity.uri} of a component the draft already holds, whatever
+     * its version or artifact, with {@code COMPONENT_IDENTITY_AMBIGUOUS} naming the identity, both entries and the fix.
+     * The replaced component no longer counts, adding an entry the draft already holds changes nothing, and an entry for
+     * the same artifact as a held one (a catalog alias of one pinned jar) is the same component, so none of them is a
+     * conflict. Identities are read from each entry's own claim, as compile reads them, never from catalog ids. An
+     * entry without a claim, or a held entry the catalog no longer has, is left to the catalog checks.
+     *
+     * @param heldEntryIds   the draft's catalog-entry ids before the intent, in draft order.
+     * @param catalogEntries the catalog the new entry is read from: the tenant's active one, or a proposal's snapshot.
+     * @return the refusal, or empty when the intent brings no second component of an identity.
+     */
+    private Optional<StudioIntentResponse> rejectIdentityConflict(String tenantId, java.util.Collection<String> heldEntryIds,
+            String intentType, Map<String, Object> payload, List<StudioVisualCatalogEntry> catalogEntries) {
+        String type = canonicalStudioIntentType(intentType);
+        String addedId;
+        String replacedId = "";
+        if ("ADD_COMPONENT".equals(type)) {
+            addedId = stringValue(payload.get("catalogEntryId"), "");
+        } else if ("REPLACE_COMPONENT".equals(type)) {
+            addedId = stringValue(payload.get("newCatalogEntryId"), "");
+            replacedId = replacedCatalogEntryId(payload);
+        } else {
+            return Optional.empty();
+        }
+        if (addedId.isBlank() || heldEntryIds.contains(addedId)) {
+            return Optional.empty();
+        }
+        String tenant = normalizeTenant(tenantId);
+        Optional<ComponentIdentity> added = (catalogEntries == null ? List.<StudioVisualCatalogEntry>of() : catalogEntries)
+                .stream().filter(entry -> addedId.equals(entry.catalogEntryId())).findFirst()
+                .flatMap(entry -> componentIdentity(tenant, entry));
+        if (added.isEmpty()) {
+            return Optional.empty();
+        }
+        List<StudioVisualCatalogEntry> active = entriesByTenant.computeIfAbsent(tenant, this::catalogEntries);
+        for (String heldId : heldEntryIds) {
+            if (heldId.equals(replacedId)) {
+                continue;
+            }
+            Optional<ComponentIdentity> held = active.stream()
+                    .filter(entry -> heldId.equals(entry.catalogEntryId())).findFirst()
+                    .flatMap(entry -> componentIdentity(tenant, entry));
+            if (held.isPresent() && held.get().identity().uri().equals(added.get().identity().uri())
+                    && !held.get().artifact().equals(added.get().artifact())) {
+                return Optional.of(StudioIntentResponse.invalid(com.unfurl.fabric.matcher.Conflict.IdentityConflict.CODE,
+                        "catalog entry '" + addedId + "' claims " + added.get().identity().uri() + " "
+                                + added.get().identity().version() + ", which draft component '" + heldId
+                                + "' already claims (" + held.get().identity().version()
+                                + "); a composition holds one component per identity, so every contract naming it would be"
+                                + " ambiguous. Keep one: replace '" + heldId + "' with '" + addedId
+                                + "' (REPLACE_COMPONENT), or remove '" + heldId + "' first"));
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * A catalog entry's claim identity and the artifact it is ({@code coordinates@sha256}). Catalog aliases of one pinned
+     * jar share the artifact, so they are one component.
+     */
+    private record ComponentIdentity(com.unfurl.dcp.claim.Identity identity, String artifact) {
+    }
+
+    /** The identity of a catalog entry's own claim, as compile reads it, and its artifact; empty without a claim. */
+    private Optional<ComponentIdentity> componentIdentity(String tenant, StudioVisualCatalogEntry entry) {
+        try {
+            CatalogEntry catalogEntry = catalogEntryForVisual(tenant, entry);
+            com.unfurl.dcp.claim.Identity identity = catalogEntry.claimDescriptor().claim().identity();
+            return identity == null || identity.uri() == null ? Optional.empty()
+                    : Optional.of(new ComponentIdentity(identity,
+                            catalogEntry.artifact().coordinates() + "@" + catalogEntry.artifact().sha256()));
+        } catch (CatalogEntryNotAdmittedException notAdmitted) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Projector: one {@code COMPONENT_IDENTITY_AMBIGUOUS} warning per identity that more than one distinct artifact among
+     * {@code entries} claims (DCP HLD-C2 A.2), naming every entry that claims it, so a draft accepted before the rule
+     * shows what to remove. Aliases of one artifact alone are one component and add no warning.
+     */
+    private List<String> identityConflictWarnings(String tenant, List<StudioVisualCatalogEntry> entries) {
+        Map<java.net.URI, List<String>> entryIdsByIdentity = new java.util.TreeMap<>();
+        Map<java.net.URI, Set<String>> artifactsByIdentity = new LinkedHashMap<>();
+        for (StudioVisualCatalogEntry entry : entries) {
+            componentIdentity(tenant, entry).ifPresent(component -> {
+                entryIdsByIdentity.computeIfAbsent(component.identity().uri(), ignored -> new ArrayList<>()).add(entry.catalogEntryId());
+                artifactsByIdentity.computeIfAbsent(component.identity().uri(), ignored -> new HashSet<>()).add(component.artifact());
+            });
+        }
+        List<String> warnings = new ArrayList<>();
+        entryIdsByIdentity.forEach((identity, entryIds) -> {
+            if (artifactsByIdentity.get(identity).size() > 1) {
+                warnings.add(com.unfurl.fabric.matcher.Conflict.IdentityConflict.CODE + ": '"
+                        + String.join("', '", entryIds.stream().sorted().toList()) + "' claim " + identity
+                        + "; a composition holds one component per identity; remove or replace all but one");
+            }
+        });
+        return warnings;
+    }
+
+    /** An authoring proposal that would bring a second component of one identity: a gap in the refusal's own words. */
+    private static StudioAuthoringConverseResponse identityConflictGap(String sessionId, StudioIntentResponse refusal, String entryId) {
+        return StudioAuthoringConverseResponse.gap(sessionId,
+                "A proposed component would be a second component of one identity: " + refusal.reason() + ": "
+                        + refusal.details(),
+                List.of(entryId));
     }
 
     /**

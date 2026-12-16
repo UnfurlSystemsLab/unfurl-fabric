@@ -142,6 +142,8 @@ public final class NoMatchExplanation {
                     new MatchFailureReason(kind, "CHILD_CLAIM", null, c.aggregate(), c.detail());
             case Conflict.ChildClaimCycleConflict c ->
                     new MatchFailureReason(kind, "CHILD_CLAIM_CYCLE", null, null, c.detail());
+            case Conflict.IdentityConflict c ->
+                    new MatchFailureReason(kind, Conflict.IdentityConflict.CODE, null, null, c.detail());
         };
     }
 

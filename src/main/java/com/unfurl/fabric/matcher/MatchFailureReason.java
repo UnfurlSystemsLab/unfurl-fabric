@@ -11,7 +11,8 @@ package com.unfurl.fabric.matcher;
  * @param reasonCode           for an unmet need the {@link UnmetCapabilityRequirement.Reason} name; for a conflict the
  *                             {@link Conflict} variant's code ({@code MISSING_CAPABILITY}, {@code VERSION},
  *                             {@code OFFER_DETAIL}, {@code ARTIFACT}, {@code REFUSAL}, {@code BINDING},
- *                             {@code DEPENDENCY}).
+ *                             {@code DEPENDENCY}, {@code CHILD_CLAIM}, {@code CHILD_CLAIM_CYCLE},
+ *                             {@code COMPONENT_IDENTITY_AMBIGUOUS}).
  * @param capability           the capability the cause names, or null when it names none.
  * @param componentCoordinates for a {@code DEPENDENCY} conflict, the component whose claim declares the dependency;
  *                             otherwise null.

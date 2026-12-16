@@ -1846,6 +1846,140 @@ class StudioCatalogServiceTest {
         });
     }
 
+    /** A component of identity urn:unfurl:test:dup-foundry. */
+    private static final String DUP_FOUNDRY = "com.unfurl:dup-foundry:1.0.0";
+    /** A launcher jar that carries the same claim under its own coordinates, as a launcher shading a component does. */
+    private static final String DUP_LAUNCHER = "com.unfurl:dup-launcher:1.0.0";
+    /** A later version of the same identity. */
+    private static final String DUP_FOUNDRY_NEXT = "com.unfurl:dup-foundry:1.1.0";
+    /** An unrelated component. */
+    private static final String DUP_PLACEHOLDER = "com.unfurl:dup-placeholder:1.0.0";
+
+    /**
+     * One component per identity (DCP HLD-C2 A.2; LLD-fabric-studio-api, Sessions): a second component whose claim has
+     * the identity of one the draft holds is refused when it is added, whatever its version or artifact, naming the
+     * identity, both entries and the fix. Re-adding the held entry changes nothing, and replacing the held component with
+     * another build of itself is accepted.
+     */
+    @Test
+    void refusesASecondComponentOfOneIdentityWhenItIsAdded(@TempDir Path dir) throws Exception {
+        writeIdentityTwins(dir);
+        StudioCatalogService service = new StudioCatalogService(null, dir);
+        StudioCreateDraftCompositionResponse created = service.createDraftSession("tenant-a", "assembly-a",
+                new StudioCreateDraftCompositionRequest("tenant-a", "assembly-a", "sha256:catalog", "", "", "", "alice", "Alice"));
+        addComponent(service, created.session(), DUP_FOUNDRY, 0);
+
+        StudioIntentResponse launcher = intent(service, created.session(), "ADD_COMPONENT", Map.of("catalogEntryId", DUP_LAUNCHER), 1);
+        assertThat(launcher.status()).isEqualTo("INVALID");
+        assertThat(launcher.reason()).isEqualTo("COMPONENT_IDENTITY_AMBIGUOUS");
+        assertThat(launcher.details())
+                .contains("catalog entry '" + DUP_LAUNCHER + "' claims urn:unfurl:test:dup-foundry 1.0.0")
+                .contains("draft component '" + DUP_FOUNDRY + "' already claims (1.0.0)")
+                .contains("replace '" + DUP_FOUNDRY + "' with '" + DUP_LAUNCHER + "' (REPLACE_COMPONENT)");
+        StudioIntentResponse later = intent(service, created.session(), "ADD_COMPONENT", Map.of("catalogEntryId", DUP_FOUNDRY_NEXT), 1);
+        assertThat(later.reason()).as("another version is the same identity").isEqualTo("COMPONENT_IDENTITY_AMBIGUOUS");
+        assertThat(later.details()).contains("urn:unfurl:test:dup-foundry 1.1.0");
+        assertThat(service.draftSession("tenant-a", "assembly-a", created.session().sessionId()).sceneRevision())
+                .as("a refused intent leaves the draft as it was").isEqualTo(1);
+
+        assertThat(intent(service, created.session(), "ADD_COMPONENT", Map.of("catalogEntryId", DUP_FOUNDRY), 1).status())
+                .as("adding the held entry again is not a conflict").isEqualTo("VALID");
+        assertThat(intent(service, created.session(), "REPLACE_COMPONENT",
+                Map.of("oldCatalogEntryId", DUP_FOUNDRY, "newCatalogEntryId", DUP_LAUNCHER), 2).status())
+                .as("replacing a component with another build of itself").isEqualTo("VALID");
+        StudioDynamicDcpProjection projection = service.dynamicDcpProjection("tenant-a", "assembly-a", created.session().sessionId());
+        assertThat(projection.nodes()).extracting(StudioDynamicDcpNode::catalogEntryId)
+                .contains(DUP_LAUNCHER).doesNotContain(DUP_FOUNDRY);
+        assertThat(projection.warnings()).noneMatch(warning -> warning.startsWith("COMPONENT_IDENTITY_AMBIGUOUS"));
+        assertThat(service.resolveDeployment(new StudioDeploymentResolveRequest(null, null, null, null, true, null,
+                "tenant-a", "assembly-a", created.session().sessionId(), "", "")).status()).isEqualTo("RESOLVED");
+    }
+
+    /**
+     * A draft that already holds two components of one identity, accepted before the rule: the projection draws both and
+     * names them, views carry the same words as an error diagnostic, resolution and compile refuse it with a
+     * COMPONENT_IDENTITY_AMBIGUOUS conflict naming both artifacts, and removing one clears it.
+     */
+    @Test
+    void namesAndRefusesADraftThatAlreadyHoldsTwoComponentsOfOneIdentity(@TempDir Path dir) throws Exception {
+        Path catalog = Files.createDirectories(dir.resolve("catalog"));
+        writeIdentityTwins(catalog);
+        Path statePath = dir.resolve("studio-state.json");
+        StudioStateStore store = new StudioStateStore(statePath);
+        StudioCatalogService before = new StudioCatalogService(store, catalog);
+        StudioCreateDraftCompositionResponse created = before.createDraftSession("tenant-a", "assembly-a",
+                new StudioCreateDraftCompositionRequest("tenant-a", "assembly-a", "sha256:catalog", "", "", "", "alice", "Alice"));
+        addComponent(before, created.session(), DUP_FOUNDRY, 0);
+        addComponent(before, created.session(), DUP_PLACEHOLDER, 1);
+        // Rewrite the second addition as the launcher, as a draft saved before the rule could hold it.
+        ObjectMapper json = StudioJson.mapper();
+        com.fasterxml.jackson.databind.JsonNode state = json.readTree(statePath.toFile());
+        for (com.fasterxml.jackson.databind.JsonNode log : state.findValues("intentLog")) {
+            for (com.fasterxml.jackson.databind.JsonNode intent : log) {
+                com.fasterxml.jackson.databind.JsonNode payload = intent.path("payload");
+                if (payload.isObject() && DUP_PLACEHOLDER.equals(payload.path("catalogEntryId").asText())) {
+                    ((com.fasterxml.jackson.databind.node.ObjectNode) payload).put("catalogEntryId", DUP_LAUNCHER);
+                }
+            }
+        }
+        json.writeValue(statePath.toFile(), state);
+        StudioCatalogService service = new StudioCatalogService(store, catalog);
+        String sessionId = created.session().sessionId();
+
+        StudioDynamicDcpProjection projection = service.dynamicDcpProjection("tenant-a", "assembly-a", sessionId);
+        assertThat(projection.nodes()).extracting(StudioDynamicDcpNode::catalogEntryId).contains(DUP_FOUNDRY, DUP_LAUNCHER);
+        assertThat(projection.warnings()).contains("COMPONENT_IDENTITY_AMBIGUOUS: '" + DUP_FOUNDRY + "', '" + DUP_LAUNCHER
+                + "' claim urn:unfurl:test:dup-foundry; a composition holds one component per identity; remove or replace all but one");
+        assertThat(service.viewProjection("tenant-a", "assembly-a", sessionId, "flow", Optional.empty()).diagnostics())
+                .anySatisfy(diagnostic -> {
+                    assertThat(diagnostic.code()).isEqualTo("COMPONENT_IDENTITY_AMBIGUOUS");
+                    assertThat(diagnostic.severity()).isEqualTo("ERROR");
+                });
+        StudioDeploymentResolveResponse refused = service.resolveDeployment(new StudioDeploymentResolveRequest(null, null,
+                null, null, true, null, "tenant-a", "assembly-a", sessionId, "", ""));
+        assertThat(refused.reason()).isEqualTo("NO_MATCH");
+        assertThat(refused.reasons()).anySatisfy(reason -> {
+            assertThat(reason.reasonCode()).isEqualTo("COMPONENT_IDENTITY_AMBIGUOUS");
+            assertThat(reason.message()).startsWith("urn:unfurl:test:dup-foundry is claimed by more than one selected component: ")
+                    .contains(DUP_FOUNDRY + " (sha256:").contains(DUP_LAUNCHER + " (sha256:");
+        });
+        assertThat(compile(service, created.session()).status()).isNotEqualTo("COMPILED");
+
+        removeComponent(service, service.draftSession("tenant-a", "assembly-a", sessionId), DUP_FOUNDRY, 2);
+        assertThat(service.dynamicDcpProjection("tenant-a", "assembly-a", sessionId).warnings())
+                .noneMatch(warning -> warning.startsWith("COMPONENT_IDENTITY_AMBIGUOUS"));
+        assertThat(service.resolveDeployment(new StudioDeploymentResolveRequest(null, null, null, null, true, null,
+                "tenant-a", "assembly-a", sessionId, "", "")).status()).isEqualTo("RESOLVED");
+    }
+
+    /**
+     * Two components that claim urn:unfurl:test:dup-foundry (a component, a launcher carrying its claim under other
+     * coordinates, and a later version), plus an unrelated component.
+     */
+    private static void writeIdentityTwins(Path dir) throws IOException {
+        String foundry = StudioTestCatalog.manifest("dup-foundry", "1.0.0", List.of("dup.run"));
+        StudioTestCatalog.writeJar(dir.resolve("dup-foundry.jar"), foundry);
+        StudioTestCatalog.writeJar(dir.resolve("dup-launcher.jar"),
+                foundry.replace("coordinates: com.unfurl:dup-foundry:1.0.0", "coordinates: com.unfurl:dup-launcher:1.0.0"));
+        StudioTestCatalog.writeJar(dir.resolve("dup-foundry-next.jar"), StudioTestCatalog.manifest("dup-foundry", "1.1.0", List.of("dup.run")));
+        StudioTestCatalog.writeJar(dir.resolve("dup-placeholder.jar"),
+                StudioTestCatalog.manifest("dup-placeholder", "1.0.0", List.of("placeholder.run")));
+    }
+
+    /** Applies one intent as alice and returns Fabric's answer, accepted or not. */
+    private static StudioIntentResponse intent(StudioCatalogService service, StudioDraftSession session, String type,
+                                               Map<String, String> payload, long revision) {
+        StudioIntentRequest request = new StudioIntentRequest();
+        request.tenantId = session.tenantId();
+        request.assemblyId = session.assemblyId();
+        request.sessionId = session.sessionId();
+        request.baseRevision = revision;
+        request.type = type;
+        request.collaboratorId = "alice";
+        payload.forEach(request::put);
+        return service.applyIntent(session.tenantId(), session.assemblyId(), session.sessionId(), request);
+    }
+
     /**
      * The assembly's open draft (LLD-fabric-studio-api, The open draft): the session most recently started or edited,
      * kept by a save, and after an import the snapshot summary's session when imported, else the first, else none.

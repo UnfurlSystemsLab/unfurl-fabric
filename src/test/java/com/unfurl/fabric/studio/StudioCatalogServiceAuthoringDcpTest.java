@@ -591,6 +591,35 @@ class StudioCatalogServiceAuthoringDcpTest {
         assertThat(response.unmet()).containsExactly("not-admitted");
     }
 
+    /**
+     * One component per identity (DCP HLD-C2 A.2): a proposal whose intents, checked in order, would bring a second
+     * component of one identity is a gap in the refusal's own words, naming the entry.
+     */
+    @Test
+    void rejectsProposalThatWouldBringASecondComponentOfOneIdentity(@TempDir Path dir) throws Exception {
+        String foundry = StudioTestCatalog.manifest("twin", "1.0.0", List.of("twin.run"));
+        StudioTestCatalog.writeJar(dir.resolve("twin.jar"), foundry);
+        StudioTestCatalog.writeJar(dir.resolve("twin-launcher.jar"),
+                foundry.replace("coordinates: com.unfurl:twin:1.0.0", "coordinates: com.unfurl:twin-launcher:1.0.0"));
+        StudioCatalogService service = new StudioCatalogService(null, dir)
+                .useAuthoringInvocable(invocable(Map.of(
+                        "kind", "proposal",
+                        "assistantMessage", "Proposed.",
+                        "proposal", Map.of(
+                                "needsYaml", "targetApplicationName: x\n",
+                                "intents", List.of(
+                                        Map.of("type", "ADD_COMPONENT", "catalogEntryId", "com.unfurl:twin:1.0.0"),
+                                        Map.of("type", "ADD_COMPONENT", "catalogEntryId", "com.unfurl:twin-launcher:1.0.0")),
+                                "deploymentPolicy", Map.of()))));
+
+        StudioAuthoringConverseResponse response = service.converseAuthoring(REQUEST);
+
+        assertThat(response.kind()).isEqualTo("gap");
+        assertThat(response.unmet()).containsExactly("com.unfurl:twin-launcher:1.0.0");
+        assertThat(response.assistantMessage()).contains("COMPONENT_IDENTITY_AMBIGUOUS")
+                .contains("urn:unfurl:test:twin").contains("com.unfurl:twin:1.0.0");
+    }
+
     @Test
     void routesGapThroughInjectedDcpInvocable() {
         StudioCatalogService service = StudioTestCatalog.service()
