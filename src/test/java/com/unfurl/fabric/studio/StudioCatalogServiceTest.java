@@ -1080,7 +1080,7 @@ class StudioCatalogServiceTest {
             assertThat(preview.available()).as(String.valueOf(preview.absentReason())).isTrue();
             for (var secret : preview.requiredSecrets()) {
                 var status = service.deploymentSecretStatus("tenant-a", "local");
-                service.saveDeploymentSecret("tenant-a", "local", secret.name(), status.revision(), "synthetic-test-value".toCharArray());
+                service.saveDeploymentSecret("tenant-a", "local", secret.reference(), status.revision(), "synthetic-test-value".toCharArray());
             }
             String id = java.util.UUID.randomUUID().toString();
             var request = new StudioCatalogService.DeploymentRequest("local", id, preview.provenance().contractHash(), preview.environmentSha256(), containerPolicy());
@@ -1174,7 +1174,7 @@ class StudioCatalogServiceTest {
                 assertThat(binding.auditEnabled()).isTrue();
                 assertThat(binding.enabled()).isTrue();
             });
-            assertThat(plan.requiredSecrets()).allSatisfy(secret -> assertThat(secret.name()).doesNotContain("="));
+            assertThat(plan.requiredSecrets()).allSatisfy(secret -> assertThat(secret.reference()).doesNotContain("="));
             assertThat(service.emitPlan("tenant-a", "assembly-flow", sessionId, "local", policy))
                     .as("asked again, the cached answer").isSameAs(plan);
 

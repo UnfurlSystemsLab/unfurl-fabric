@@ -42,4 +42,55 @@ class StudioSecretApplyTest {
         assertThat(bridge.apply(directory, target, "b", "local", store, true, effective -> { throw new AssertionError("must not apply missing secrets"); }))
                 .isInstanceOf(ApplyResult.Failed.class);
     }
+
+    /**
+     * HLD-E3 §6.1: a FILE request is read by its reference and handed over under its handoff variable, beside the ENV
+     * launcher variable, with the store's revision; the handoff never carries an unrequested value.
+     */
+    @Test void handsOverFileRequestsByVariableWithTheRevision(@TempDir Path directory) throws Exception {
+        Files.writeString(directory.resolve("emit-manifest.json"), "{\"requiredSecrets\":["
+                + "{\"boundComponentId\":\"foundry\",\"form\":\"ENV\",\"reference\":\"UNFURL_FOUNDRY_CREDENTIAL_KEY\"},"
+                + "{\"boundComponentId\":\"unfurl-foundry\",\"form\":\"FILE\",\"mountPath\":\"/opt/unfurl/foundry/secrets\","
+                + "\"reference\":\"secret://a/providers/gemini\"}]}");
+        var store = new FileStudioDeploymentSecrets(new StudioStateStore(directory.resolve("state.json")));
+        var first = store.put("a", "local", "UNFURL_FOUNDRY_CREDENTIAL_KEY", "", "synthetic-credential".toCharArray());
+        var second = store.put("a", "local", "secret://a/providers/gemini", first.revision(), "synthetic-provider".toCharArray());
+        store.put("a", "local", "secret://a/providers/unrequested", second.revision(), "synthetic-other".toCharArray());
+        String revision = store.status("a", "local").revision();
+        var target = new DeploymentTarget("local-compose", "local", Optional.empty(), Optional.empty(), Map.of(), List.of());
+        AtomicReference<String> handoff = new AtomicReference<>();
+        var bridge = new StudioSecretApply();
+
+        var result = bridge.apply(directory, target, "a", "local", store, false, effective -> {
+            try { handoff.set(Files.readString(Path.of(effective.options().get("secretsFile")))); }
+            catch (Exception failure) { throw new AssertionError(failure); }
+            return new ApplyResult.Ok(List.of(), false);
+        });
+
+        assertThat(result).isInstanceOf(ApplyResult.Ok.class);
+        assertThat(handoff.get()).isEqualTo("UNFURL_FOUNDRY_CREDENTIAL_KEY=\"synthetic-credential\"\n"
+                + "UNFURL_SECRET__A__PROVIDERS__GEMINI=\"synthetic-provider\"\n"
+                + "UNFURL_SECRET_REVISION=\"" + revision + "\"\n");
+        bridge.apply(directory, target, "a", "local", store, true, effective -> {
+            assertThat(effective.credentialRefs()).containsExactlyInAnyOrder("UNFURL_FOUNDRY_CREDENTIAL_KEY",
+                    "UNFURL_SECRET__A__PROVIDERS__GEMINI", "UNFURL_SECRET_REVISION");
+            return new ApplyResult.Ok(List.of(), true);
+        });
+    }
+
+    /** A missing reference is named and nothing is applied; a plan naming another tenant's reference is refused (principle 6). */
+    @Test void refusesMissingAndForeignReferences(@TempDir Path directory) throws Exception {
+        var store = new FileStudioDeploymentSecrets(new StudioStateStore(directory.resolve("state.json")));
+        var target = new DeploymentTarget("local-compose", "local", Optional.empty(), Optional.empty(), Map.of(), List.of());
+        Files.writeString(directory.resolve("emit-manifest.json"), "{\"requiredSecrets\":[{\"boundComponentId\":\"f\","
+                + "\"form\":\"FILE\",\"mountPath\":\"/opt/s\",\"reference\":\"secret://a/providers/missing\"}]}");
+        assertThat(new StudioSecretApply().apply(directory, target, "a", "local", store, false,
+                effective -> { throw new AssertionError("must not apply"); }))
+                .isEqualTo(new ApplyResult.Failed("unbound Studio deployment secrets: secret://a/providers/missing"));
+        Files.writeString(directory.resolve("emit-manifest.json"), "{\"requiredSecrets\":[{\"boundComponentId\":\"f\","
+                + "\"form\":\"FILE\",\"mountPath\":\"/opt/s\",\"reference\":\"secret://b/providers/key\"}]}");
+        assertThat(new StudioSecretApply().apply(directory, target, "a", "local", store, false,
+                effective -> { throw new AssertionError("must not apply"); }))
+                .isEqualTo(new ApplyResult.Failed("this plan's secret references name another tenant"));
+    }
 }

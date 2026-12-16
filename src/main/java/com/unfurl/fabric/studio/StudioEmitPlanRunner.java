@@ -200,8 +200,7 @@ final class StudioEmitPlanRunner {
             return new Outcome(null, ok.manifest().targetKind(),
                     ok.artifacts().stream().map(a -> new StudioEmitPlanPreview.Artifact(
                             a.path().toString().replace('\\', '/'), a.kind().name(), a.sha256())).toList(),
-                    ok.manifest().requiredSecrets().stream().map(s -> new StudioEmitPlanPreview.SecretRequest(
-                            s.name(), s.boundComponentId(), s.targetStoreHint())).toList(),
+                    ok.manifest().requiredSecrets().stream().map(StudioEmitPlanPreview.SecretRequest::of).toList(),
                     summarize(RuntimeBindingCodec.read(bindingYaml), inputs),
                     sha256(bindingYaml), ok.manifest().emitManifestSha256());
         } catch (Refused refused) {
@@ -236,6 +235,9 @@ final class StudioEmitPlanRunner {
             options.put("deploymentInstance", com.unfurl.fabric.deploy.DeploymentIdentity.instance(inputs.tenant(), inputs.environment().name()));
             options.put("deploymentRevision", inputs.signed().canonicalHash());
         }
+        // The environment's secret store reaches the emitter only through its reserved options (HLD-E3 §5, source 3).
+        var secretStore = inputs.environment().secretStore();
+        if (secretStore != null) options.putAll(secretStore.targetOptions());
         if (deployment && "local-compose".equals(source.kind())) options.put("packageRuntimeInputs", "true");
         else if (!"local-compose".equals(source.kind()) && options.containsKey("runtimeSettings")) throw new Refused("RUNTIME_SETTINGS_UNSUPPORTED", "Runtime settings require local-compose");
         return new DeploymentTarget(source.kind(), source.environment(), source.region(), source.endpoint(), options, source.credentialRefs());

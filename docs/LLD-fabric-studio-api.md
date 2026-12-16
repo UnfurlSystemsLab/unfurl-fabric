@@ -735,20 +735,29 @@ Studio's client always sends the tenant and assembly of its scope.
 
 For a saved `local-compose` environment, `GET /studio/tenants/{tenant}/deployment-environments/{name}/secrets` returns
 `{revision, configuredNames}` only. `PUT .../secrets/{secretName}` accepts `{expectedRevision, value}`;
-`DELETE` accepts `expectedRevision` as a query parameter. Revisions are random opaque tokens, not value hashes; the
-initial token is empty. Stale writes return `409 SECRET_REVISION_CONFLICT`. Names match `[A-Z_][A-Z0-9_]{0,127}`;
+`DELETE` accepts `expectedRevision` as a query parameter. A value for a FILE request is keyed by its reference, which
+contains `/` and so travels in the body or query, never the path: `PUT .../secrets` accepts `{reference,
+expectedRevision, value}` and `DELETE .../secrets` accepts `reference` and `expectedRevision` as query parameters
+(HLD-E3 §10.1). The reference must be `secret://<tenant>/<path>` with the route's tenant (`SecretReference`, emitter
+HLD-E3 §5), else `400 SECRET_INPUT_INVALID`. `configuredNames` lists names and references together, sorted. Revisions
+are random opaque tokens, not value hashes; the initial token is empty. Stale writes return
+`409 SECRET_REVISION_CONFLICT`. Names match `[A-Z_][A-Z0-9_]{0,127}`;
 values are nonempty UTF-8 text up to 16 KiB without NUL or line endings (Compose env inputs). Errors never echo values.
 Unknown environments and unsupported targets are refused. Routes use the existing tenant authorization boundary and
 `Cache-Control: no-store`. There is no plaintext GET. Ephemeral servers refuse provisioning.
 
 `StudioDeploymentSecrets` extends the neutral substrate `SecretResolver` port. Exact references are
 `secret://<tenant>/deployment-environments/<environment>/<name>`, requiring matching `ExecutionContext.tenantId`.
+A value keyed by a reference is read through the port's environment-scoped `resolveEntry(tenant, environment, key)`,
+the one read both kinds of key share, so a reference never needs a second, nested reference grammar.
 The local adapter AES-GCM encrypts each environment map with tenant/environment associated data. The owner-only master
 key and ciphertext live under `studio-deployment-secrets/` beside state; back up both together. Snapshots, diagnostics,
 exports, signing identities and emit previews carry no values. Deleting an environment does not implicitly erase its
 secret store; explicit secret removal is supported and names remain scoped to the tenant/environment for reuse.
 
-The emit Secret requests card supplies empty password inputs and configured/missing status for `local-compose-env`.
+The emit Secret requests card lists each request by its reference (a variable name, or `secret://<tenant>/<path>`),
+says how it is delivered (an environment variable, or a file at `<mount path>/<tenant>/<path>` in the component) and
+supplies an empty password input labelled `Value for <reference>` with configured/missing status.
 Save clears the input, including on error. Scope changes discard pending results; browser persistence is forbidden.
 Secret changes never recompile or change preview hashes. Missing values do not prevent preview: they block apply.
 
@@ -759,7 +768,8 @@ required names. Missing values refuse before apply. A protected temporary Compos
 existing `secretsFile` target option and deleted in `finally`, including dry-run/failure. Stitched apply refuses these
 flags until a per-target scope is defined. The apply worker must have access to the same secret store as Studio.
 
-**Secret stores (unfurl-deploy-emitter HLD-E3, accepted 2026-12-16; not implemented).** The store above becomes one
+**Secret stores (unfurl-deploy-emitter HLD-E3, accepted 2026-12-16; first slice implemented, HLD-E3 §10.1).** The
+store above becomes one
 store kind, `unfurl-managed`, which an environment chooses explicitly. Each environment names exactly one secret store
 and one mode in `secretStore` (see the model below); nothing is inferred from the target kind, the hosting cloud or the
 environment's name, and the store is independent of where the workload runs (a cloud-agnostic environment hosted on
@@ -778,6 +788,22 @@ AWS may keep its secrets in Vault or Azure Key Vault).
 - **Apply.** `StudioDeploymentApply` delivers `unfurl-managed` values to the worker for `local-compose` as today, now
   also as files (HLD-E3 §6.1); for other targets it stops refusing when the environment names a store of its own, and
   the worker checks availability before any effect (HLD-E3 §9).
+- **First slice (implemented).** `secretStore` accepts kind `unfurl-managed`, mode `files`, empty `settings` and no
+  `bootstrapCredentialRef`, on `local-compose` only. Every other kind or mode, settings or a bootstrap credential is
+  refused on save with `400 ENVIRONMENT_INVALID`: the problem names the field (`secretStore.kind`, `.mode`,
+  `.settings` or `.bootstrapCredentialRef`) and its message starts `SECRET_STORE_UNSUPPORTED:` and says the choice is
+  designed (HLD-E3) but not available yet; nothing is accepted and then ignored. `unfurl-managed` on any other target
+  kind is a `secretStore.kind` problem citing HLD-E3 principle 8. `componentSecrets` keys are the binding plan's component ids
+  (non-blank, at most 256 characters); each value is a list of `secret://<tenant>/<path>` references with the
+  environment's tenant, valid by `SecretReference`, without duplicates or two references sharing one HLD-E3 §4.4 name,
+  at most 128 in all (the store's limit). An environment saved without `secretStore` lists no component secrets; on
+  `local-compose` its launcher variables are still served by Studio's store, which is what it used before HLD-E3.
+  The preview passes the store to the emitter as the reserved target options `secretStore.mode` and
+  `secretStore.componentSecrets` (canonical JSON); an environment's own options never name them. At apply,
+  `StudioSecretApply` reads the plan's requests, resolves each one by its key (the variable name for ENV, the reference
+  for FILE, whose tenant must be the apply's), refuses with the missing keys before any effect, and writes the private
+  handoff: one line per request named by its handoff variable, plus `UNFURL_SECRET_REVISION` = the store's opaque
+  revision when the plan has FILE requests. The handoff is deleted in `finally`, as before.
 
 A deployment environment is what an emit needs besides the contract: where it runs, and the operator's settings for its
 runtime bindings. Studio keeps the tenant's environments, so the emit-plan preview (*StudioEmitPlanPreview*) never asks
@@ -813,19 +839,20 @@ are bound by the deploy backend at apply time.
   - `documentation? {visibilityDefault?, visibility?, observationIntervalMs?, observationMaxBackoffMs?}`, where
     `visibility` is the text of a documentation-visibility file;
   - `disabledBindings[]`, entries `<providerClaimUri>#<capability>`.
-- `secretStore` (HLD-E3, accepted 2026-12-16, not implemented): `{kind, mode, settings, bootstrapCredentialRef?,
-  componentSecrets {componentId: [secret://…]}}`. `settings` are non-secret (region, vault URI, namespace, prefix, KV
-  mount, auth method); `bootstrapCredentialRef` names the deployment secret that authenticates to the store where no
-  workload identity exists; `componentSecrets` lists references a component reads that neither its emitter backend
-  nor its runtime binding names. Included in `contentSha256`.
+- `secretStore?` (HLD-E3; the first slice accepts what *Secret stores* above lists): `{kind, mode, settings,
+  bootstrapCredentialRef?, componentSecrets {componentId: [secret://…]}}`. `settings` are non-secret (region, vault
+  URI, namespace, prefix, KV mount, auth method); `bootstrapCredentialRef` names the deployment secret that
+  authenticates to the store where no workload identity exists; `componentSecrets` lists references a component reads
+  that neither its emitter backend nor its runtime binding names. Included in `contentSha256` when present.
 - `revision` starts at 1 and grows with each save; `updatedAt` is the save time. The revision is for concurrent
   editing only: deleting an environment and creating it again starts at revision 1 again, so a revision never
   identifies content.
-- `contentSha256` is the SHA-256 of the canonical JSON of `{target, bindings}` (object keys sorted, absent values
-  left out), computed by Fabric on every save and every read, never taken from a request. It identifies what an emit
+- `contentSha256` is the SHA-256 of the canonical JSON of `{target, bindings, secretStore}` (object keys sorted,
+  absent values left out, so an environment without `secretStore` keeps the hash it had), computed by Fabric on every
+  save and every read, never taken from a request. It identifies what an emit
   reads from the environment: equal content gives an equal hash, whatever the revision.
 
-**Saving.** `PUT` with `StudioDeploymentEnvironmentRequest {expectedRevision, target, bindings}` creates the environment
+**Saving.** `PUT` with `StudioDeploymentEnvironmentRequest {expectedRevision, target, bindings, secretStore?}` creates the environment
 when `expectedRevision` is 0 and it does not exist, and replaces it when `expectedRevision` is its revision. Otherwise
 it is `409 ENVIRONMENT_REVISION_CONFLICT` with the current revision, so two editors never overwrite each other. `DELETE`
 takes the same check. A save or delete is all or nothing: the change is kept only once Studio state is written, and

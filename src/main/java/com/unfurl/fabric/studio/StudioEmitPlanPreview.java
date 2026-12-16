@@ -25,7 +25,7 @@ import java.util.List;
  * @param absentReason        why not, when unavailable, under the refusing step's own code.
  * @param targetKind          the emitter that rendered it.
  * @param artifacts           the emitted artifacts, with this run's hashes.
- * @param requiredSecrets     the secret requests: name, bound component, store hint; never a value.
+ * @param requiredSecrets     the secret requests: reference, form, bound component and mount; never a value.
  * @param runtimeBindings     the generated runtime bindings, by reference names only.
  * @param bindingsSha256      this run's runtime-binding set hash.
  * @param emitManifestSha256  this run's emit-manifest hash.
@@ -82,13 +82,25 @@ public record StudioEmitPlanPreview(
     }
 
     /**
-     * One secret the deployment needs (HLD-E §5.3), by name only.
+     * One secret the deployment needs (unfurl-deploy-emitter HLD-E3 §5), by reference only, never a value.
      *
-     * @param name             the secret's name, for example {@code UNFURL_FOUNDRY_CREDENTIAL_KEY}.
+     * <p>Pattern: <b>DTO</b> projecting the emitter's {@code SecretRequest}; the secrets card keys a value by
+     * {@code reference} and shows how it is delivered.
+     *
+     * @param reference        a launcher variable name (ENV), for example {@code UNFURL_FOUNDRY_CREDENTIAL_KEY}, or a
+     *                         {@code secret://<tenant>/<path>} reference (FILE).
+     * @param form             {@code ENV} or {@code FILE}.
      * @param boundComponentId the component it is bound to.
-     * @param targetStoreHint  where the target expects it, for example {@code local-compose-env}.
+     * @param mountPath        the component's secret mount for FILE, else null.
+     * @param targetPath       the file it is delivered to for FILE ({@code <mountPath>/<tenant>/<path>}), else null.
      */
-    public record SecretRequest(String name, String boundComponentId, String targetStoreHint) {
+    public record SecretRequest(String reference, String form, String boundComponentId, String mountPath, String targetPath) {
+        /** Projector: the emitter's request as the preview reports it. */
+        static SecretRequest of(com.unfurl.deploy.spi.SecretRequest request) {
+            boolean file = request.form() == com.unfurl.deploy.spi.SecretForm.FILE;
+            return new SecretRequest(request.reference(), request.form().name(), request.boundComponentId(),
+                    request.mountPath(), file ? request.targetPath() : null);
+        }
     }
 
     /**

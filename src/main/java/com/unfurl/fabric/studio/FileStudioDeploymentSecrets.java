@@ -29,7 +29,7 @@ public final class FileStudioDeploymentSecrets implements StudioDeploymentSecret
 
     /** Stores one value after input and revision checks; ciphertext publication is atomic and no value is returned. */
     @Override public synchronized Status put(String tenant, String environment, String name, String expectedRevision, char[] value) {
-        validateName(name);
+        validateKey(tenant, name);
         if (value == null || value.length == 0 || value.length > 16384) throw invalid();
         for (char character : value) if (character == '\0' || character == '\r' || character == '\n') throw invalid();
         String text = new String(value);
@@ -45,7 +45,7 @@ public final class FileStudioDeploymentSecrets implements StudioDeploymentSecret
 
     /** Removes one provisioned name, retaining an opaque revision even when the environment becomes empty. */
     @Override public synchronized Status remove(String tenant, String environment, String name, String expectedRevision) {
-        validateName(name);
+        validateKey(tenant, name);
         Payload payload = checked(tenant, environment, expectedRevision);
         payload.values.remove(name);
         save(tenant, environment, payload);
@@ -64,9 +64,31 @@ public final class FileStudioDeploymentSecrets implements StudioDeploymentSecret
         return value == null ? Optional.empty() : Optional.of(new SecretValue(value.toCharArray()));
     }
 
+    /** Environment-scoped read by key (a name or a reference of the tenant); decryption stays internal. */
+    @Override public synchronized Optional<SecretValue> resolveEntry(String tenant, String environment, String key) {
+        validateKey(tenant, key);
+        String value = read(tenant, environment).values.get(key);
+        return value == null ? Optional.empty() : Optional.of(new SecretValue(value.toCharArray()));
+    }
+
     /** Validates a Compose environment name without ever including a submitted value in an exception. */
     public static void validateName(String name) {
         if (name == null || !name.matches("[A-Z_][A-Z0-9_]{0,127}")) throw invalid();
+    }
+
+    /**
+     * Validates a store key: a launcher variable name, or a {@code secret://<tenant>/<path>} reference (HLD-E3 §5) whose
+     * tenant is the scope's, so one tenant can never key a value under another tenant's reference.
+     */
+    public static void validateKey(String tenant, String key) {
+        if (com.unfurl.deploy.spi.SecretReference.isReference(key)) {
+            com.unfurl.deploy.spi.SecretReference reference;
+            try { reference = com.unfurl.deploy.spi.SecretReference.parse(key); }
+            catch (IllegalArgumentException malformed) { throw invalid(); }
+            if (!reference.tenant().equals(tenant) || !reference.text().equals(key)) throw invalid();
+            return;
+        }
+        validateName(key);
     }
 
     /** Opaque revision guard: prevents two editors from silently overwriting or deleting each other's provisioned values. */
@@ -162,7 +184,7 @@ public final class FileStudioDeploymentSecrets implements StudioDeploymentSecret
     }
 
     /** Value-free validation refusal; no input is interpolated into the message. */
-    private static IllegalArgumentException invalid() { return new IllegalArgumentException("SECRET_INPUT_INVALID: use a valid environment-variable name and nonempty single-line value up to 16 KiB"); }
+    private static IllegalArgumentException invalid() { return new IllegalArgumentException("SECRET_INPUT_INVALID: use a valid environment-variable name or a secret://<tenant>/<path> reference of this tenant, and a nonempty single-line value up to 16 KiB"); }
     /** Sanitized storage failure deliberately carries no cause that could contain plaintext JSON. */
     private static IllegalStateException unavailable() { return new IllegalStateException("SECRET_STORAGE_UNAVAILABLE: deployment secrets could not be read or saved"); }
 
