@@ -66,6 +66,11 @@ downloads only. Generation does not imply trust: the operator explicitly approve
 Tenant approval never edits operator-supplied signing keys or trust directories. Access uses the same trusted-network
 or authenticated gateway tenant membership boundary as the rest of Studio; do not expose an unauthenticated Studio.
 
+Secret stores (unfurl-deploy-emitter HLD-E3, accepted 2026-12-16): each deployment environment names its own store
+and mode. Studio's store serves `local-compose` only; Kubernetes and cloud environments name a store of their own, so
+no exported assembly depends on Studio and the worker never writes a Kubernetes `Secret` holding a value. External
+stores are checked by metadata before apply, never read by Fabric. Runtime inputs still refuse any `secrets` folder.
+
 Fabric must not embed secret values in generated substrate profiles or contract metadata.
 
 `SubstrateProfileDeriver` excludes secret-like environment keys such as key, token, secret, password, API key, and access key names. Keep this behavior covered when adding new substrate metadata sources.

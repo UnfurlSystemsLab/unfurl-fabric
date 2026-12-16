@@ -759,6 +759,26 @@ required names. Missing values refuse before apply. A protected temporary Compos
 existing `secretsFile` target option and deleted in `finally`, including dry-run/failure. Stitched apply refuses these
 flags until a per-target scope is defined. The apply worker must have access to the same secret store as Studio.
 
+**Secret stores (unfurl-deploy-emitter HLD-E3, accepted 2026-12-16; not implemented).** The store above becomes one
+store kind, `unfurl-managed`, which an environment chooses explicitly. Each environment names exactly one secret store
+and one mode in `secretStore` (see the model below); nothing is inferred from the target kind, the hosting cloud or the
+environment's name, and the store is independent of where the workload runs (a cloud-agnostic environment hosted on
+AWS may keep its secrets in Vault or Azure Key Vault).
+
+- **Kinds:** `unfurl-managed` and `operator-env-file` (the CLI's `secretsFile`), both for `local-compose` only, because
+  Studio is not part of an exported assembly (HLD-E3 principle 8); `kubernetes-secret`, `aws-secrets-manager`,
+  `azure-key-vault` and `hashicorp-vault` for any target. **Modes:** `files`, `environment-variables` (typical for
+  development) or `resolved` (the workload reads the store with its own identity).
+- **Provisioning** through the routes above stays `unfurl-managed` only. Besides variable names it accepts a
+  `secret://<tenant>/<path>` reference for a FILE request; the reference's tenant must be the route's. Values set in
+  an external store are never sent to Fabric.
+- **Save checks.** Fabric refuses an environment whose target cannot carry out its store and mode (for example
+  `unfurl-managed` on `k8s`), whose references would not be valid names in the store after HLD-E3 §4.2's mapping, or
+  whose store needs a bootstrap credential the environment does not name. Problems name the field, never a value.
+- **Apply.** `StudioDeploymentApply` delivers `unfurl-managed` values to the worker for `local-compose` as today, now
+  also as files (HLD-E3 §6.1); for other targets it stops refusing when the environment names a store of its own, and
+  the worker checks availability before any effect (HLD-E3 §9).
+
 A deployment environment is what an emit needs besides the contract: where it runs, and the operator's settings for its
 runtime bindings. Studio keeps the tenant's environments, so the emit-plan preview (*StudioEmitPlanPreview*) never asks
 a browser user for server paths or CLI flags. An environment holds **references only, never secret values**: secrets
@@ -793,6 +813,11 @@ are bound by the deploy backend at apply time.
   - `documentation? {visibilityDefault?, visibility?, observationIntervalMs?, observationMaxBackoffMs?}`, where
     `visibility` is the text of a documentation-visibility file;
   - `disabledBindings[]`, entries `<providerClaimUri>#<capability>`.
+- `secretStore` (HLD-E3, accepted 2026-12-16, not implemented): `{kind, mode, settings, bootstrapCredentialRef?,
+  componentSecrets {componentId: [secret://…]}}`. `settings` are non-secret (region, vault URI, namespace, prefix, KV
+  mount, auth method); `bootstrapCredentialRef` names the deployment secret that authenticates to the store where no
+  workload identity exists; `componentSecrets` lists references a component reads that neither its emitter backend
+  nor its runtime binding names. Included in `contentSha256`.
 - `revision` starts at 1 and grows with each save; `updatedAt` is the save time. The revision is for concurrent
   editing only: deleting an environment and creating it again starts at revision 1 again, so a revision never
   identifies content.
