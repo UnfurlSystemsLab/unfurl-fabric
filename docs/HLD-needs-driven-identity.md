@@ -87,6 +87,16 @@ Identity is in the composition when a selected component offers `identity-contex
 (HLD-unfurl-fabric, Core Flow step 3), so compile, the CLI matcher, Studio and assembly storage all refuse such a
 candidate with the same reason.
 
+**A declared mode is a promise about the deployed component.** The gate trusts the claim, so a claim declares `JWT` or
+`OIDC` only when its component, as deployed, verifies tokens in every deployment shape it supports. Where the vendor
+can verify tokens natively but nothing yet configures it to, the claim declares `[]` and the gate refuses it. For a
+service Unfurl runs, that means the configuration adapter generates and verifies the vendor's token settings. For a
+customer-managed instance, the adapter must verify before deployment that the instance enforces the identity binding's
+issuer and audience. The modes and the `identity-context` dependency are added to the claim in the release that ships
+that adapter, never before. (Example: Grafana and the OpenTelemetry Collector, unfurl-adapters-observability HLD,
+*Identity: both paths*.) A claim that declared them early would sign a composition in which the service runs
+unprotected (root `CLAUDE.md` rule 6).
+
 ## 3. Unmet needs fail with the cause and the fix
 
 Fabric selects components only for the capabilities the needs require. For each required capability
