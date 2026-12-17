@@ -1246,11 +1246,12 @@ add:
     `VERSION_NOT_OFFERED`, `OFFER_DETAILS_UNSATISFIED`, `REJECTED_BY_TRUST_POLICY`).
   - **`CONFLICT`:** `reasonCode` names the `Conflict` variant (`MISSING_CAPABILITY`, `VERSION`, `OFFER_DETAIL`,
     `ARTIFACT`, `REFUSAL`, `BINDING`, `DEPENDENCY`, `CHILD_CLAIM`, `CHILD_CLAIM_CYCLE`,
-    `COMPONENT_IDENTITY_AMBIGUOUS`). An identity conflict's message names the identity and every selected component
-    that claims it, by coordinates and artifact hash.
+    `COMPONENT_IDENTITY_AMBIGUOUS`, `IDENTITY_UNSUPPORTED`). An identity conflict's message names the identity and every
+    selected component that claims it, by coordinates and artifact hash. An `IDENTITY_UNSUPPORTED` message names the
+    component that cannot take the identity path and the fix (HLD-needs-driven-identity §2a).
   - **Optional fields:** `capability` is set when the cause names one. `componentCoordinates` is set for `DEPENDENCY`,
-    naming the component whose claim declares the unresolved dependency, and for `CHILD_CLAIM`, naming the aggregate
-    whose required child is missing.
+    naming the component whose claim declares the unresolved dependency, for `CHILD_CLAIM`, naming the aggregate
+    whose required child is missing, and for `IDENTITY_UNSUPPORTED`, naming the component that cannot verify tokens.
 - `trustRejections[] {coordinates, reasonCode, message}`, one per reason of each `trust.RejectedEntry` the match
   considered.
   - `coordinates` are the rejected entry's artifact coordinates.
