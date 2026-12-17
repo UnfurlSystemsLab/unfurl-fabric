@@ -1498,13 +1498,14 @@ This follows DCP A.14 and A.15.
 - **The grouping aggregate.** It is recorded in `CompiledContract.groups`. It is never a contract party, never placed and
   never emitted.
 - **Which members enter.**
-  - **Which groups are in.** A group is in the composition when it was extracted, or when it is a required member of
-    a group that is in.
+  - **Which groups are in.** A group is in the composition when it was extracted, when it is a required member of a
+    group that is in, or when it is an optional member of a group that is in and one of its own members enters.
   - **Required members** of a group that is in enter the composition with it.
   - **An optional member** enters only when one of its offers is bound, including through the user's recorded
     selection.
-  - **An optional nested group** offers nothing, so it never enters by itself. Only its members whose offers are bound
-    enter (DCP A.15).
+  - **An optional nested group** offers nothing, so it never enters by itself. It enters with the first of its members
+    that enters, and its required members then enter with it (DCP A.15, *the grouping aggregate*). So binding a member
+    of a nested group brings every group between that member and the draft, each with its required members.
   - An optional member that nothing binds stays in the group and is shown as not in the composition (*Projection*,
     below). It has no contract, and nothing is packaged for it.
 - **Members' needs.** Every member in the composition has its own needs satisfied, by a visible provider inside the
@@ -1512,6 +1513,9 @@ This follows DCP A.14 and A.15.
 - **Visibility.** The group's `exposes` decides which members' offers can serve components outside it.
   - A need of an outside component that only a hidden member offers stays unmet.
   - The result carries `CAPABILITY_NOT_EXPOSED`, naming the group, the member and the capability.
+  - This holds for an optional nested group that has not entered yet. A need outside it reaches its members only
+    through what it exposes, because binding one of them would bring it in. So a capability a nested group hides is
+    never bound from outside it, at any depth.
 - **Needs.** The draft keeps its own needs. The release's profile needs are not imported. In a fork they are the
   constraint floor; here the group brings only its members.
 - **Recorded selections.**

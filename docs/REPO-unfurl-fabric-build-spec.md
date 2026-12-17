@@ -377,7 +377,11 @@ path.
   - an upgrade with every outcome (`KEPT`, `SUPERSEDED`, `MEMBER_REMOVED_BY_RELEASE`, `NOW_REQUIRED`,
     `SELECTION_DROPPED`), and a downgrade;
   - the differences view;
-  - groups three levels deep: extracted, upgraded at depth two, and republished as a release that carries them.
+  - groups three levels deep: extracted, upgraded at depth two, and republished as a release that carries them;
+  - a nested hidden capability: an optional nested group hides a member's capability. A component outside that group,
+    in the enclosing group or elsewhere in the draft, needs it and is refused `CAPABILITY_NOT_EXPOSED`, both before
+    the nested group has entered and after another binding brought it in. Binding the nested group's exposed
+    capability brings it with its required members, and, three levels deep, every group above it.
 - **Tests: state and agreement.**
   - a snapshot round trip and a restart;
   - rollback on a persistence failure;
