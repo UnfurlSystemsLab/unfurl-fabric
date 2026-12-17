@@ -1327,7 +1327,12 @@ artifact of their response.
 | `colourOverlay` | one of the active overlays, or absent |
 | `renderer` | `THREE_D`, `TWO_D`, `TABLE`; `THREE_D` only with `FLOW` or `TOPOLOGY` (Studio LLD §5.2) |
 | `layout` | `ASSEMBLY`, `EXPLODED`; only with `FLOW` and `THREE_D` |
+| `collapsedGroups` [proposed] | a list of distinct `groupId`s (`group-<uuid>`) of groups drawn collapsed (*Published assemblies: extract into the current draft*) |
 
+- **Collapsed groups.**
+  - A malformed or repeated entry is `400 LAYOUT_STATE_INVALID`.
+  - An entry that names no group of the assembly's open draft is kept as stored and ignored when drawing. It is not an
+    error, because removing a group never edits the layout.
 - **Validation.** Each value is validated, and a value outside its set is `400 LAYOUT_STATE_INVALID` naming the field.
   It is never coerced to a default. The same applies to a `colourOverlay` that is not among `activeOverlays`, and to a
   `layout` outside 3D Flow.
@@ -1356,7 +1361,7 @@ unfurl-ui/packages/fabric-validation-client/src/httpClient.ts
 When changing server routes or record shapes, update the TypeScript client and its tests in the same change.
 
 ## Published assemblies: create editable draft
-Host configuration `unfurl.studio.publishedAssemblies` (or `UNFURL_STUDIO_PUBLISHED_ASSEMBLIES`) is a JSON array of `{tenantId,id,repository,uri,version}` approved release locators. Repository paths are host-only. GET `/studio/tenants/{tenant}/published-assemblies` verifies each tenant-approved release using Studio trust keys and returns id, URI, version, family and profile. An invalid configured release fails explicitly. POST `/studio/tenants/{tenant}/assemblies/{newAssembly}/fork-release` takes `{releaseId,displayName}`. Destination must not exist. Fabric re-verifies release bytes, validates/adopts all selected jars, rejects tenant coordinate/hash conflicts, and constructs a fresh draft with ADD_COMPONENT intents and no compile records. Source definition, needs, origin manifest hash and artifact pins persist with the session. Needs are resolved from persisted fork provenance after restart. Catalog and draft metadata commit together with rollback on persistence failure; content-addressed unreferenced jars are harmless on failed commits. GET the same fork-release route returns provenance for the assembly's current session. Runtime configurations and bindings are never imported. Unsupported artifacts fail before commit. Normal editing and compilation use the restored inventory; The original needs remain the constraint floor while newly selected providers join the inventory. Origin metadata is an internal revision-zero FORK_RELEASE log record, followed by normal revisioned ADD_COMPONENT records; projection ignores that provenance record. Forking is source reuse, not opaque nested-release composition.
+Host configuration `unfurl.studio.publishedAssemblies` (or `UNFURL_STUDIO_PUBLISHED_ASSEMBLIES`) is a JSON array of `{tenantId,id,repository,uri,version}` approved release locators. Repository paths are host-only. GET `/studio/tenants/{tenant}/published-assemblies` verifies each tenant-approved release using Studio trust keys and returns id, URI, version, family and profile. An invalid configured release fails explicitly. POST `/studio/tenants/{tenant}/assemblies/{newAssembly}/fork-release` takes `{releaseId,displayName}`. Destination must not exist. Fabric re-verifies release bytes, validates/adopts all selected jars, rejects tenant coordinate/hash conflicts, and constructs a fresh draft with ADD_COMPONENT intents and no compile records. Source definition, needs, origin manifest hash and artifact pins persist with the session. Needs are resolved from persisted fork provenance after restart. Catalog and draft metadata commit together with rollback on persistence failure; content-addressed unreferenced jars are harmless on failed commits. GET the same fork-release route returns provenance for the assembly's current session. Runtime configurations and bindings are never imported. Unsupported artifacts fail before commit. Normal editing and compilation use the restored inventory; The original needs remain the constraint floor while newly selected providers join the inventory. Origin metadata is an internal revision-zero FORK_RELEASE log record, followed by normal revisioned ADD_COMPONENT records; projection ignores that provenance record. Forking is source reuse, not opaque nested-release composition. To reuse a release inside a draft that already exists, extract it instead (*Published assemblies: extract into the current draft*).
 
 ### Fork drift and effective pins
 
@@ -1365,6 +1370,230 @@ so the remaining draft and inventory recovery actions stay available. Resolution
 `RELEASE_ARTIFACT_DRIFT` reason. Effective release pins are replayed from immutable FORK_RELEASE provenance, retiring
 an entry's pin on its first accepted REMOVE_COMPONENT or REPLACE_COMPONENT. Re-adding that entry is an explicit new
 selection and uses the current admitted bytes. The original origin pins remain unchanged for audit and snapshots.
+
+## Published assemblies: extract into the current draft [proposed]
+
+Design: ADR-003 D1 (`research/Docs/files/ADR-003-one-composition-and-deployment-model.md`); DCP HLD-C2 A.14 and A.15,
+including the grouping aggregate; the release format is `LLD-composite-artifact-storage.md`, *Grouping releases*.
+**Depends on A.15** in DCP and in Fabric's composer (ADR-003, step 2). Nothing in this section is built before that.
+
+Forking (above) copies a release into a new assembly. Extraction adds a release to a draft that already exists, as one
+**group**:
+- The group is the release's grouping aggregate (A.15), with the release's components under it as its **members**.
+- The draft composes the members and makes their contracts itself, like any of its components.
+- Nothing of the release's compiled output is imported: no contracts, signatures, bindings, compile records or runtime
+  configuration.
+
+| Method | Path | Request | Response |
+|---|---|---|---|
+| `GET` | `/studio/tenants/{tenantId}/assemblies/{assemblyId}/sessions/{sessionId}/groups` | | `List<StudioGroup>` |
+| `POST` | `/studio/tenants/{tenantId}/assemblies/{assemblyId}/sessions/{sessionId}/groups` | `StudioExtractReleaseRequest` | `StudioIntentResponse` |
+| `POST` | `/studio/tenants/{tenantId}/assemblies/{assemblyId}/sessions/{sessionId}/groups/{groupId}/release` | `StudioUpgradeGroupRequest` | `StudioUpgradeGroupResponse` |
+| `GET` | `/studio/tenants/{tenantId}/assemblies/{assemblyId}/sessions/{sessionId}/groups/{groupId}/differences` | | `StudioGroupDifferences` |
+
+- **Requests.**
+  - `StudioExtractReleaseRequest` is `{baseRevision, releaseId, omitMembers?}`.
+  - `StudioUpgradeGroupRequest` is the same, for the group's new release.
+  - `omitMembers` lists `claim_uri`s of optional members to leave out.
+- **Removing a group** is the intent `REMOVE_GROUP {groupId}` on the existing intents route.
+- **Authorization** is the intents route's, in both identity paths.
+- **Stale revisions.** A stale `baseRevision` returns the stale intent response and changes nothing.
+- **Refusals** are `400` with a code and details, as intent refusals are. An unknown `groupId` or `releaseId` is `404`.
+- **Authoring proposals** (*Authoring Tool Gateway*) do not extract or upgrade groups. They may propose the component
+  intents below, under the same group rules.
+
+### What can be extracted
+
+- **Only an approved release.** It must be on the tenant's approved list, verified as for forking
+  (`StudioPublishedAssemblies.read` with Studio's trust keys). A draft is never extracted, and neither is a group
+  inside another draft: to reuse one, publish it first.
+- **Only a grouping release** (storage LLD), whose claim is a grouping aggregate. A release published before grouping
+  releases restates its members' offers in its own claim. It is refused with `RELEASE_NOT_GROUPABLE`, naming the
+  release, and it can still be forked.
+- **At most once per draft.** A second group with the same grouping identity is `COMPONENT_IDENTITY_AMBIGUOUS` (A.2),
+  whatever its version. To take another version, upgrade the group (below).
+
+### Extraction is one atomic edit
+
+`StudioCatalogService.extractRelease` is a Unit of Work, with the steps and rollback of `forkPublishedAssembly`:
+1. **Check the revision.** A stale `baseRevision` changes nothing.
+2. **Read and verify the release.** Admit each member jar as forking does: `RELEASE_ARTIFACT_INVALID`,
+   `RELEASE_ARTIFACT_CONFLICT`, and the companion check.
+3. **Build the group tree.** The tree is the release's grouping claim, the nested groups the release carries, and the
+   members under them (*Groups nest*, below).
+4. **Apply `omitMembers`.**
+   - Each entry must name an optional member, at any depth.
+   - A required member is `GROUP_MEMBER_REQUIRED`, naming the group and the member.
+   - A name that is not a member is `GROUP_MEMBER_NOT_FOUND`.
+5. **Check identities against the draft (A.2).** This covers every member kept and every grouping aggregate in the
+   tree. A clash is `COMPONENT_IDENTITY_AMBIGUOUS`, even when it is the same artifact, because one component has one
+   place in the tree.
+
+   The details name the identity, the release's member and the draft's component, and give the fix: `release '<r>'
+   brings <uri> as member '<m>', which draft component '<held>' already claims; a composition holds one component per
+   identity. Remove '<held>' first, and the group's member takes its place; or, when '<m>' is optional, extract with
+   omitMembers [<uri>] so that '<held>' serves the group instead`.
+
+   - **Omitting is the way to share.** An outside provider can serve a member, because visibility limits only offers
+     that leave a group (A.15).
+   - **Removing has a cost.** Once the draft's own component is removed, its other components reach the group's
+     member only through what the group exposes.
+6. **Record and commit.**
+   - Append one revisioned `EXTRACT_RELEASE` record and advance the revision.
+   - Persist, restoring every changed map on failure.
+   - Publish the session event.
+
+**The `EXTRACT_RELEASE` record** is the group's single entry in the draft:
+```text
+{ groupId, releaseId, uri, releaseVersion, manifestHash, claimVersion, claimHash, definitionYaml,
+  groups:     [ { claimUri, claimVersion, claimHash, releaseVersion, releaseManifestHash, definitionYaml } ],
+  members:    { <claim_uri>: { catalogEntryId, sha256, claimHash } },
+  omitted:    [ <claim_uri> ],
+  selections: [ the release's recorded selections (A.15) ] }
+```
+- `groupId` is server-assigned (`group-<uuid>`) and survives upgrades.
+- `groups` holds the nested groups (*Groups nest*, below).
+- `members` holds every member component of the tree, with its release pin.
+
+A draft that reuses many releases holds one record per group, never one record per member.
+
+### Membership is fixed by the release
+
+Inside a group, the draft can change only what DCP lets an aggregate's composition change without changing its claim
+(A.14 names children by identity only). It uses the existing intents.
+- **Replace a member's build or version** with `REPLACE_COMPONENT`, keeping its identity. The new component is still the
+  child, by identity.
+  - A replacement with another identity is refused for a required member (`GROUP_MEMBER_REQUIRED`).
+  - For an optional member it omits that member and adds the new component outside the group. The response carries an
+    `INFO` diagnostic, `GROUP_MEMBER_OMITTED`.
+- **Remove an optional member** with `REMOVE_COMPONENT`. A required member is `GROUP_MEMBER_REQUIRED`.
+- **Restore an omitted member** with `ADD_COMPONENT` of an entry with its identity, which A.14 makes the child again.
+- **Satisfy a member's need from outside the group** with `ADD_COMPONENT`, as for any component.
+- **Choose among candidates** (ambiguity selections and set-need members, A.15). The choices are recorded as the draft's
+  own.
+
+Membership itself cannot change inside the draft: no new member identity, no member made optional or required, and no
+different `exposes`. For any of those, fork the release, publish a new one, then upgrade or extract again.
+
+**Pins and drift.**
+- A member's effective pin is its release pin until its first accepted `REMOVE_COMPONENT` or `REPLACE_COMPONENT`, as in
+  *Fork drift and effective pins*.
+- A pinned member whose bytes are gone is `RELEASE_ARTIFACT_DRIFT` in the projection, in resolution and in compile.
+
+### Groups nest
+
+- **How a release records its groups.** A release published from a draft that held groups records them: its
+  `CompiledContract.groups` and its carried `source/groups/` claims (storage LLD).
+- **Extraction rebuilds that tree.** Each nested group is a member of its parent group, with its own release reference
+  and its own members under it, at any depth.
+- **Every operation works at any depth.**
+  - Upgrading a nested group to another release is a replacement of that member: the parent's claim names it by
+    identity.
+  - The nested group's members follow the same rules.
+- **Local changes belong to the innermost group** that holds the member.
+
+### What a group contributes to composition
+
+This follows DCP A.14 and A.15.
+- **The grouping aggregate.** It is recorded in `CompiledContract.groups`. It is never a contract party, never placed and
+  never emitted.
+- **Which members enter.**
+  - **Which groups are in.** A group is in the composition when it was extracted, when it is a required member of a
+    group that is in, or when it is an optional member of a group that is in and one of its own members enters.
+  - **Required members** of a group that is in enter the composition with it.
+  - **An optional member** enters only when one of its offers is bound, including through the user's recorded
+    selection.
+  - **An optional nested group** offers nothing, so it never enters by itself. It enters with the first of its members
+    that enters, and its required members then enter with it (DCP A.15, *the grouping aggregate*). So binding a member
+    of a nested group brings every group between that member and the draft, each with its required members.
+  - An optional member that nothing binds stays in the group and is shown as not in the composition (*Projection*,
+    below). It has no contract, and nothing is packaged for it.
+- **Members' needs.** Every member in the composition has its own needs satisfied, by a visible provider inside the
+  group or outside it. Otherwise compile refuses, naming the member, its group and the need.
+- **Visibility.** The group's `exposes` decides which members' offers can serve components outside it.
+  - A need of an outside component that only a hidden member offers stays unmet.
+  - The result carries `CAPABILITY_NOT_EXPOSED`, naming the group, the member and the capability.
+  - This holds for an optional nested group that has not entered yet. A need outside it reaches its members only
+    through what it exposes, because binding one of them would bring it in. So a capability a nested group hides is
+    never bound from outside it, at any depth.
+- **Needs.** The draft keeps its own needs. The release's profile needs are not imported. In a fork they are the
+  constraint floor; here the group brings only its members.
+- **Recorded selections.**
+  - The release's selections for its members' needs are copied into the draft's selections, with the group named as
+    their origin.
+  - A need that a copied selection no longer settles is reported as ambiguous, for the user to select. One example: an
+    outside component now offers the same capability.
+
+### Upgrading a group to another release
+
+`POST .../groups/{groupId}/release` is one atomic edit, with the steps and rollback of extraction. A downgrade to an older
+release is the same operation.
+- **Same grouping identity.** The new release must be an approved grouping release with the group's `identity.uri`.
+  Another identity is `GROUP_IDENTITY_MISMATCH`: remove the group and extract the other release.
+- **Members are replayed from the new release.**
+- **Each local change is re-applied when it still fits.** Fit is judged against three pins: the old release's (the
+  base), the draft's, and the new release's.
+  - **A replacement** is `KEPT` when the new release pins the same artifact for that identity as the old one did.
+    - If the new release changed that member, the release's version wins and the change is `SUPERSEDED`.
+    - If the identity is no longer a member, the change is `MEMBER_REMOVED_BY_RELEASE` and the replacement leaves the
+      draft. The user can add it back as their own component.
+  - **An omission** is `KEPT` while the identity is still an optional member.
+    - It is `NOW_REQUIRED` when the member became required, and the member is restored.
+    - It is `MEMBER_REMOVED_BY_RELEASE` when the identity is no longer a member.
+  - **A selection** is `KEPT` while its need and the chosen candidate still exist. Otherwise it is `SELECTION_DROPPED`,
+    and the composer asks again.
+  - **A nested group the user upgraded** is a replacement, and follows the replacement rule.
+- **New members.** `omitMembers` applies to the new release's optional members, so a clash with a new member can be
+  avoided in the same step. A.2 is checked against the rest of the draft, as at extraction.
+- **The response.** `StudioUpgradeGroupResponse` lists every local change with its outcome. Nothing is dropped without
+  being listed.
+- **The record.** It is recorded as one revisioned `UPGRADE_GROUP` record:
+  `{groupId, from: {releaseVersion, manifestHash}, to: <the release record>, outcomes}`.
+
+### Differences from the release
+
+`GET .../groups/{groupId}/differences` is a read-only Projector (`StudioGroupDifferences`). It compares the group's
+current members and selections with its release's:
+- **Members**, by identity: `UNCHANGED`, `REPLACED {from, to}`, `OMITTED`, or `DRIFTED` (the pinned bytes are gone).
+- **Selections**: `SAME`, `CHANGED {from, to}`, or `ADDED`. An `ADDED` selection is one the draft made for an ambiguity
+  the release did not have.
+- **Nested groups**, each with its own release version and its own differences.
+
+`GET .../groups` returns each group with its release version and whether it differs from its release, at any depth.
+
+### Removing a group
+
+`REMOVE_GROUP {groupId}` removes the grouping aggregate, every member and every nested group, together with the group's
+local changes and selections. A need of another component that a member satisfied becomes unmet, as when any component
+is removed. A nested group follows member rules:
+- an optional nested group is omitted;
+- a required one is `GROUP_MEMBER_REQUIRED`.
+
+### Projection, snapshots and compile
+
+- **Projection.**
+  - **The group node.** The session projection draws each group as a `StudioDynamicDcpNode` for its grouping
+    aggregate, with `dcpType: GROUP`. The node adds `groupId`, the release version, `exposes`, and the group's
+    boundary needs. Boundary needs are the needs of its members in the composition that nothing inside it satisfies
+    (A.15).
+  - **Members.** Members are drawn under the group as declared containment (`derivation: DECLARED`), and nested groups
+    under their parents.
+  - **No deployment facts.** The group node has no catalog entry (`catalogEntryId` is empty), no artifact and no
+    deployment shape.
+  - **No replacement.** Its `replacementAllowed` is false: a group changes release through the upgrade route.
+  - **Members not in the composition.** A member node adds `inComposition`, which is false for an optional member
+    that is not in the composition.
+  - **Collapsing a group** is Studio view state, saved as `StudioLayoutState.collapsedGroups` (*Layout state
+    extension*). It is never an input to the projection or to validity.
+  - **Replay.** The projection and compile replay `EXTRACT_RELEASE`, `UPGRADE_GROUP` and `REMOVE_GROUP` with the
+    component intents, in log order, so both see the same membership.
+- **Snapshots** carry the session's intent log, release records included, so a loaded snapshot replays the same
+  groups. The member jars are admitted at extraction. A Studio that lacks them reports missing or drifted entries, as
+  for forks.
+- **Compile.** Compile records each group in `CompiledContract.groups` (fabric-contract):
+  `{claimUri, claimVersion, claimHash, releaseVersion, releaseManifestHash}`, the record DCP A.15 requires because no
+  contract pins a grouping aggregate. It also exports each group's claim document as a support artifact, so that the
+  draft can be published as a grouping release that carries its groups.
 
 ## CLI/Studio deployment sequence (D-SEQ)
 

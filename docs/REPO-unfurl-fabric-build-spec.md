@@ -346,6 +346,48 @@ This repository participates in the `UnfurlSystemsLab` private Maven package cha
 
 ## Studio published-release fork
 Reuse AssemblyStorageService verification and artifact admission; add tenant-approved release listing and atomic draft fork routes, persisted source/pin provenance and restored needs. Test tamper refusal, unknown tenant/release, destination conflict, persistence/restart and editable unsigned membership.
+
+## Studio release extraction into the current draft [proposed]
+Built after DCP HLD-C2 A.15 and Fabric's A.15 composer (ADR-003, step 2). Design: `LLD-fabric-studio-api.md`,
+*Published assemblies: extract into the current draft*, and `LLD-composite-artifact-storage.md`, *Grouping releases*.
+Reuse the fork's release verification, artifact admission, effective-pin replay and rollback; add no second admission
+path.
+
+- **fabric-contract.** Add `CompiledContract.groups`, with its codec and canonical bytes. An envelope without groups
+  keeps its canonical bytes, so existing signed envelopes and releases still verify.
+- **Storage.**
+  - grouping-release publication and verification checks;
+  - `source/groups/` payloads;
+  - `assembly-publish --groups`.
+- **Studio.**
+  - extraction, upgrade, differences and `REMOVE_GROUP`;
+  - the group rules on component intents;
+  - replay of the group records in the projection and in compile;
+  - the group projection node;
+  - compile's group record and the group claim support artifacts;
+  - the TypeScript client mirror and its tests.
+- **Tests: extraction.**
+  - extracting a grouping release into a draft that already has components;
+  - refusing a release published before grouping releases (`RELEASE_NOT_GROUPABLE`);
+  - an A.2 clash, including the same artifact, and its `omitMembers` fix;
+  - an omitted optional member served from outside the group;
+  - refusing removal of a required member;
+  - a capability that only a hidden member offers, reported as `CAPABILITY_NOT_EXPOSED`.
+- **Tests: upgrades and groups.**
+  - an upgrade with every outcome (`KEPT`, `SUPERSEDED`, `MEMBER_REMOVED_BY_RELEASE`, `NOW_REQUIRED`,
+    `SELECTION_DROPPED`), and a downgrade;
+  - the differences view;
+  - groups three levels deep: extracted, upgraded at depth two, and republished as a release that carries them;
+  - a nested hidden capability: an optional nested group hides a member's capability. A component outside that group,
+    in the enclosing group or elsewhere in the draft, needs it and is refused `CAPABILITY_NOT_EXPOSED`, both before
+    the nested group has entered and after another binding brought it in. Binding the nested group's exposed
+    capability brings it with its required members, and, three levels deep, every group above it.
+- **Tests: state and agreement.**
+  - a snapshot round trip and a restart;
+  - rollback on a persistence failure;
+  - projection and compile agreeing on membership;
+  - authorization with Studio membership enforcement on, and on the trusted-network path.
+
 # Studio signing-key ownership
 
 The Studio application layer owns a signing-key repository port returning the existing Fabric/DCP signer. Its file
