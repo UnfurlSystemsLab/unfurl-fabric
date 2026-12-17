@@ -73,10 +73,13 @@ workspace and are removed after dispatch. The worker has no published host port.
 
 Fabric Studio API is served by `com.unfurl.fabric.studio.StudioServer`. It uses the JDK `HttpServer` and JSON records, not generated OpenAPI.
 
-The Flowfoundry export runbook may generate OpenAPI and Swagger UI artifacts for deployed operator/client endpoints
-from the signed DCP contract, runtime bindings, service route descriptors, and tool schemas. That documentation phase
-does not make Studio's server implementation OpenAPI-generated; Studio remains the source-owned HTTP adapter and the
-generated OpenAPI is an export artifact.
+Studio does not generate or host API documentation for a deployed assembly. Each component's OpenAPI ships SHA-256
+pinned in its own jar (DCP HLD-C2 A.13 `api_documents`). A deployed assembly serves browsable documentation through the
+`unfurl-api-catalog` composition component when the signed contract includes it; without it, each component's own
+`/openapi.*` (and Flow's `/swagger-ui`) still serves its documents. Neither the configuration export nor an assembly
+snapshot carries a Swagger UI. At export time Studio only checks the documentation (`fabric.documentation-check`,
+`HLD-api-documentation-artifacts.md` section 6, which replaced Flowfoundry Step 18's generator). Studio's own HTTP API
+remains a source-owned adapter, not generated from OpenAPI.
 
 Default bind address is `127.0.0.1` and default port is `7878`.
 
@@ -1316,6 +1319,64 @@ Fabric pins suite/source identities and reuses worker authorization and deployme
 The worker resolves platform service aliases and credentials, observes deployment drift and runs
 bounded HTTP assertions behind the neutral FunctionalTestRunner port. No health-check substitution,
 raw response disclosure, arbitrary executable upload or automatic replay is allowed.
+
+## Authored configuration export [proposed]
+
+Design: `HLD-authored-configuration-export.md`. The worker operation is unfurl-deployment `LLD-deployment-lifecycle`,
+D-CX; the claim declaration is DCP HLD-C2 A.16.
+
+| Method | Route | Body | Response |
+|---|---|---|---|
+| `POST` | `/studio/tenants/{tenantId}/deployment-environments/{environment}/deployments/{deploymentId}/configuration-exports` | `{operationId}` (UUID) | `202` the `CONFIGURATION_EXPORT` operation |
+| `GET` | `/studio/tenants/{tenantId}/configuration-exports` | | the tenant's export records, newest first |
+| `GET` | `/studio/tenants/{tenantId}/configuration-exports/{reference}` | | one record, with its manifest summary |
+| `GET` | `/studio/tenants/{tenantId}/configuration-exports/{reference}/content` | | the ZIP, `application/zip` |
+
+- **Authorization.** The same operator authorization as deployment, in both identity paths. `{reference}` is the
+  export's `sha256:<hex>` runtime-input reference; another tenant's reference answers `404`, as for runtime inputs.
+- **The operation.** It follows D-FT's rules for its source (a current successful `APPLY`), pinning, idempotency (one
+  `operationId` with a different source is `409`) and environment serialization. A read changes nothing, so lost
+  contact fails the operation instead of leaving it UNKNOWN (D-CX). Its history type is `CONFIGURATION_EXPORT`. A result carries the HLD's code (section 7.3), the reference when stored, and
+  per component `{claimUri, claimVersion, state, files, bundleDigest, code, detail}` with `state` one of `INCLUDED`,
+  `NOT_DECLARED` and `FAILED`.
+- **Building the export (`ConfigurationExportBuilder`, Builder).** Shared by Studio and `fabric emit --configuration`'s
+  checks. It validates each envelope against HLD section 5.1 and the declaring claim, writes the manifest in DCP's
+  canonical JSON, signs it with Studio's signer (a deployment's composition is always signed, so the export always is),
+  and writes the deterministic ZIP of section 5.3. The ZIP is stored through `DeploymentRuntimeInputs` and so obeys every
+  runtime-input bound and the `secrets` folder refusal.
+- **Records.** One immutable record per stored export in the tenant's Studio state: `{reference, manifestSha256,
+  contractHash` (the manifest's root contract hash)`, source: {environment, deploymentId}, components, notExportable, createdAt}`. Records, like compile
+  records, are facts of this Studio: an assembly snapshot never carries them in. They are kept beside Studio's state as
+  `studio-configuration-exports/<sha256(tenant)>/<hex>.json` (`StudioConfigurationExports`, Facade). `content` returns
+  the stored ZIP only after the runtime-input store verifies it, the folder checks pass and the deterministic writer
+  reproduces the referenced bytes; it is served `application/zip` and `Cache-Control: no-store`. An unknown or another
+  tenant's reference is `404`, a malformed one `400`.
+- **Operation observations.** `configuration.code` (the section 7.3 code), `configuration.reference` when stored, and
+  `configuration.components` (the component outcomes as JSON), beside the worker's own evidence (`component.<n>`, with
+  each answer's code, SHA-256 and size, and `outcome`). No observation carries a file's content.
+- **Binding.** `configurationPath` (`EmitTargetInputs.CONFIGURATION`, the emitter's own option name) is an operator
+  path option, so an environment binds an export as `runtimeInput.configurationPath`, materialized at emit like every
+  runtime input; an operator folder named directly as `configurationPath` is also accepted. It is a composition-part
+  input, so `EmitTargetInputs` threads it on `k8s` too. At environment save, `StudioDeploymentEnvironments` runs the
+  `ExportCheck` Strategy, which Studio implements with the emitter's `AuthoredConfigurationDelivery.check` (after
+  materializing a reference): any tenant runtime input can be bound, so an export brought from another Studio is checked
+  the same way, and a problem is reported at `target.options.runtimeInput.configurationPath` (or
+  `target.options.configurationPath`). The checks that need a contract run at emit. Environment save and emit check the export (HLD section 8):
+  `CONFIGURATION_INVALID`, `CONFIGURATION_CONTRACT_MISMATCH` (emit, against the contract being emitted),
+  `CONFIGURATION_COMPONENT_NOT_DEPLOYED` and `CONFIGURATION_TARGET_UNSUPPORTED`. Each problem names the export reference
+  and, where one applies, the component.
+- **Seed observations.** HLD section 9.3. Studio's deploy writes `configuration-seed-request.json` into the emitted
+  plan, beside `functional-context.json` and before `retain` pins it, when the target options carry
+  `configurationPath`: the export's listed components that declare A.16 and that this plan emitted as a service, with
+  `path` = `seed_status_path` (the same planning as the export's: claims from the DCP runtime bundle, child contracts,
+  `EmittedServices`); an export whose listed components were not emitted as a service writes none. After a successful
+  `APPLY` the worker's `ConfigurationSeedObservations` reads the request (strict, 64 KiB), checks each service is one
+  the plan emitted, takes identity from `functional-context.json`, and reads through `HttpConfigurationExportReader`
+  with the 4 KiB `SeedStatus.MAX_BYTES` bound; it records `configurationSeed.<service>` (the state), `.bundleDigest`,
+  `.recordedDigest`, or `UNOBSERVED` with `.reason` (HLD section 9.3's codes), and `configurationSeed` =
+  `REQUEST_INVALID` for a request it cannot use. Without an execution worker, `StudioDeploymentWorkers.select` returns
+  the local adapter decorated by `ConfigurationSeedObservations.withoutWorker`, which adds `UNOBSERVED`, reason
+  `NO_WORKER`, for each requested service after a successful `APPLY`. Never a file's content.
 
 ## Deployment recovery and admission invariants
 Preparation exceptions before the durable execution-boundary marker are FAILED; exceptions after dispatch remain UNKNOWN. INSPECT provides observations, never silently clears uncertainty. An authorized operator can explicitly acknowledge an UNKNOWN operation through POST deployment-environments/{env}/deployments/{id}/reconcile with acknowledgeEffects=true and a nonblank bounded reason. Under the environment lock, reconcile first reads durable worker evidence; unresolved uncertainty is retained in observations while the operation becomes FAILED, permitting a consciously chosen new operation without automatic replay. The UI requires explicit acknowledgment and a reason.
