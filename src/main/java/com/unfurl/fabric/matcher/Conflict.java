@@ -20,7 +20,8 @@ public sealed interface Conflict
                 Conflict.DependencyConflict,
                 Conflict.ChildClaimConflict,
                 Conflict.ChildClaimCycleConflict,
-                Conflict.IdentityConflict {
+                Conflict.IdentityConflict,
+                Conflict.IdentityUnsupportedConflict {
 
     /** @return the human-readable explanation of the conflict. */
     String detail();
@@ -205,6 +206,27 @@ public sealed interface Conflict
             this(identityUri, components, identityUri + " is claimed by more than one selected component: "
                     + String.join(", ", components) + "; a composition holds one component per identity, so every"
                     + " contract naming it would be ambiguous; remove or replace all but one");
+        }
+    }
+
+    /**
+     * Identity is in the composition, but a selected component cannot take the identity path (HLD-needs-driven-identity
+     * §2a): its authentication port accepts neither {@code JWT} nor {@code OIDC}, or it accepts one but its claim does not
+     * depend on {@code identity-context}, so it would get no audience. Root CLAUDE.md rule 6 forbids running it
+     * unauthenticated while identity is in the contract, so the candidate is refused before it is signed.
+     *
+     * @param component the component's coordinates.
+     * @param problem   why it cannot take the identity path, ending with the fix.
+     * @param detail    human-readable explanation.
+     */
+    record IdentityUnsupportedConflict(String component, String problem, String detail) implements Conflict {
+        /** The code this conflict carries wherever it is reported. */
+        public static final String CODE = "IDENTITY_UNSUPPORTED";
+
+        /** Convenience constructor deriving the detail message. */
+        public IdentityUnsupportedConflict(String component, String problem) {
+            this(component, problem, component + " cannot take the identity path while identity-context is in the"
+                    + " composition: " + problem);
         }
     }
 

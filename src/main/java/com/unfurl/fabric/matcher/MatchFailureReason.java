@@ -12,9 +12,10 @@ package com.unfurl.fabric.matcher;
  *                             {@link Conflict} variant's code ({@code MISSING_CAPABILITY}, {@code VERSION},
  *                             {@code OFFER_DETAIL}, {@code ARTIFACT}, {@code REFUSAL}, {@code BINDING},
  *                             {@code DEPENDENCY}, {@code CHILD_CLAIM}, {@code CHILD_CLAIM_CYCLE},
- *                             {@code COMPONENT_IDENTITY_AMBIGUOUS}).
+ *                             {@code COMPONENT_IDENTITY_AMBIGUOUS}, {@code IDENTITY_UNSUPPORTED}).
  * @param capability           the capability the cause names, or null when it names none.
  * @param componentCoordinates for a {@code DEPENDENCY} conflict, the component whose claim declares the dependency;
+ *                             for {@code IDENTITY_UNSUPPORTED}, the component that cannot take the identity path;
  *                             otherwise null.
  * @param message              the cause's own detail text, which names its fix.
  */

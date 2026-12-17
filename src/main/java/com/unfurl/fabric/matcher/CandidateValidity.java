@@ -17,6 +17,9 @@ import java.util.List;
  * @param bindingsCompatible               whether binding preferences are compatible.
  * @param identitiesUnique                 whether every selected component claims a different identity (DCP HLD-C2
  *                                         A.2, one component per identity).
+ * @param identityCovered                  whether, when identity is in the composition, every component with an
+ *                                         authentication port can take the identity path (HLD-needs-driven-identity
+ *                                         §2a); true when identity is not in the composition.
  * @param conflicts                        the conflicts explaining any failed gate.
  */
 public record CandidateValidity(
@@ -26,6 +29,7 @@ public record CandidateValidity(
         boolean refusalsAligned,
         boolean bindingsCompatible,
         boolean identitiesUnique,
+        boolean identityCovered,
         List<Conflict> conflicts
 ) {
     /** Compact constructor: defensively copies the conflicts list. */
@@ -42,6 +46,7 @@ public record CandidateValidity(
                 && requiredDependenciesResolved
                 && refusalsAligned
                 && bindingsCompatible
-                && identitiesUnique;
+                && identitiesUnique
+                && identityCovered;
     }
 }

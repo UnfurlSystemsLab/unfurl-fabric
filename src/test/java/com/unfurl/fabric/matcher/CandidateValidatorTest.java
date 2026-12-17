@@ -1,6 +1,11 @@
 package com.unfurl.fabric.matcher;
 
+import com.unfurl.dcp.claim.AuthenticationMode;
+import com.unfurl.dcp.claim.AuthenticationPort;
+import com.unfurl.dcp.claim.Claim;
 import com.unfurl.dcp.claim.Dependencies;
+import com.unfurl.dcp.claim.IntegrationPorts;
+import com.unfurl.fabric.catalog.ClaimDescriptor;
 import com.unfurl.fabric.catalog.CatalogEntry;
 import com.unfurl.fabric.needs.ArtifactConstraint;
 import com.unfurl.fabric.needs.ArtifactVersionRange;
@@ -250,5 +255,100 @@ class CandidateValidatorTest {
 
         assertThat(validity.isValid()).isTrue();
         assertThat(validity.conflicts()).isEmpty();
+    }
+
+    /**
+     * Identity coverage (HLD-needs-driven-identity §2a), with identity in the composition: a component whose authentication
+     * port accepts neither JWT nor OIDC cannot take the identity path, so the candidate is refused with IDENTITY_UNSUPPORTED
+     * naming it. Without identity-context in the composition the same component is valid (the trusted-network path).
+     */
+    @Test
+    void identityRefusesAComponentThatCannotVerifyTokens() {
+        CatalogEntry keycloak = FabricTestFixtures.entry("keycloak", "identity-context");
+        CatalogEntry prometheus = withAuthentication(FabricTestFixtures.entry("prometheus", "metrics-store"), List.of(),
+                List.of());
+        Need withIdentity = Need.ofRequiredCapabilities(CapabilityRequirement.requiredOf("metrics-store", "^1"),
+                CapabilityRequirement.requiredOf("identity-context", "^1"));
+
+        CandidateValidity validity = validator.validate(List.of(keycloak, prometheus), withIdentity);
+
+        assertThat(validity.isValid()).isFalse();
+        assertThat(validity.identityCovered()).isFalse();
+        assertThat(validity.conflicts()).filteredOn(Conflict.IdentityUnsupportedConflict.class::isInstance).singleElement()
+                .satisfies(conflict -> {
+                    Conflict.IdentityUnsupportedConflict unsupported = (Conflict.IdentityUnsupportedConflict) conflict;
+                    assertThat(unsupported.component()).isEqualTo("com.unfurl:prometheus:1.0.0");
+                    assertThat(unsupported.detail()).contains("neither JWT nor OIDC").contains("authenticating gateway");
+                });
+        assertThat(NoMatchExplanation.draftCauses(validity.conflicts())).anySatisfy(reason -> {
+            assertThat(reason.reasonCode()).isEqualTo("IDENTITY_UNSUPPORTED");
+            assertThat(reason.componentCoordinates()).isEqualTo("com.unfurl:prometheus:1.0.0");
+        });
+
+        CandidateValidity withoutIdentity = validator.validate(List.of(prometheus),
+                Need.ofRequiredCapabilities(CapabilityRequirement.requiredOf("metrics-store", "^1")));
+        assertThat(withoutIdentity.isValid()).as("no identity-context: the trusted-network path").isTrue();
+        assertThat(withoutIdentity.identityCovered()).isTrue();
+    }
+
+    /** A component that verifies tokens and depends on identity-context is a protected service and passes, in both paths. */
+    @Test
+    void tokenVerifyingComponentWithIdentityDependencyPasses() {
+        CatalogEntry keycloak = FabricTestFixtures.entry("keycloak", "identity-context");
+        CatalogEntry grafana = withAuthentication(FabricTestFixtures.entry("grafana", "observability-dashboard"),
+                List.of(AuthenticationMode.OIDC, AuthenticationMode.JWT),
+                List.of("identity-context@v1?protocol=oauth2&owner=customer-idp"));
+        Need need = Need.ofRequiredCapabilities(CapabilityRequirement.requiredOf("observability-dashboard", "^1"),
+                CapabilityRequirement.requiredOf("identity-context", "^1"));
+
+        assertThat(validator.validate(List.of(keycloak, grafana), need).isValid()).isTrue();
+        assertThat(validator.validate(List.of(grafana), Need.ofRequiredCapabilities(
+                CapabilityRequirement.requiredOf("observability-dashboard", "^1"))).isValid()).isTrue();
+    }
+
+    /** Accepting JWT without depending on identity-context would leave the component without an audience: refused. */
+    @Test
+    void tokenVerifyingComponentWithoutIdentityDependencyIsRefused() {
+        CatalogEntry keycloak = FabricTestFixtures.entry("keycloak", "identity-context");
+        CatalogEntry collector = withAuthentication(FabricTestFixtures.entry("otel-collector", "telemetry-collector"),
+                List.of(AuthenticationMode.JWT), List.of());
+
+        CandidateValidity validity = validator.validate(List.of(keycloak, collector), Need.ofRequiredCapabilities(
+                CapabilityRequirement.requiredOf("telemetry-collector", "^1"),
+                CapabilityRequirement.requiredOf("identity-context", "^1")));
+
+        assertThat(validity.identityCovered()).isFalse();
+        assertThat(validity.conflicts()).filteredOn(Conflict.IdentityUnsupportedConflict.class::isInstance).singleElement()
+                .satisfies(conflict -> assertThat(conflict.detail()).contains("does not depend on identity-context"));
+    }
+
+    /** A component without an authentication port (a hosted component, a JDBC database) is not checked. */
+    @Test
+    void componentWithoutAuthenticationPortIsNotChecked() {
+        CatalogEntry keycloak = FabricTestFixtures.entry("keycloak", "identity-context");
+        CatalogEntry postgres = FabricTestFixtures.entry("postgresql", "relational-database");
+
+        CandidateValidity validity = validator.validate(List.of(keycloak, postgres), Need.ofRequiredCapabilities(
+                CapabilityRequirement.requiredOf("relational-database", "^1"),
+                CapabilityRequirement.requiredOf("identity-context", "^1")));
+
+        assertThat(validity.isValid()).isTrue();
+        assertThat(validity.identityCovered()).isTrue();
+    }
+
+    /**
+     * Fixture helper: copies an entry with an authentication port accepting {@code modes} and the given optional
+     * dependencies, keeping its artifact, needs and metadata.
+     */
+    private static CatalogEntry withAuthentication(CatalogEntry entry, List<AuthenticationMode> modes,
+                                                   List<String> optional) {
+        Claim c = entry.claimDescriptor().claim();
+        List<String> needs = c.dependencies() == null ? List.of() : c.dependencies().needs();
+        Claim claim = new Claim(c.identity(), c.domain(), c.refusals(), new Dependencies(needs, optional), c.offers(),
+                c.conflictResolution(), c.negotiationSurface(),
+                new IntegrationPorts(Map.of(), new AuthenticationPort(false, modes, "test"), null, null, null, null),
+                c.faults(), c.metadata());
+        return new CatalogEntry(entry.artifact(), new ClaimDescriptor(claim, entry.claimDescriptor().claimHash()),
+                entry.metadata(), null);
     }
 }
