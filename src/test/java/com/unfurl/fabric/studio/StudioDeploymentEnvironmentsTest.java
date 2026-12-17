@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -23,7 +24,13 @@ class StudioDeploymentEnvironmentsTest {
     private final Map<String, Map<String, StudioDeploymentEnvironment>> state = new ConcurrentHashMap<>();
     private final AtomicInteger saves = new AtomicInteger();
     private final StudioDeploymentEnvironments environments = new StudioDeploymentEnvironments(state, saves::incrementAndGet,
-            Clock.fixed(NOW, ZoneOffset.UTC), () -> List.of("k8s", "local-compose"));
+            Clock.fixed(NOW, ZoneOffset.UTC), () -> List.of("k8s", "local-compose"), StudioDeploymentEnvironmentsTest::exportCheck);
+
+    /** Test Strategy: the export check, which accepts only the folder and reference named "good". */
+    private static Optional<String> exportCheck(String tenant, String option, String value) {
+        return value.endsWith("good") || value.equals("sha256:" + "a".repeat(64)) ? Optional.empty()
+                : Optional.of("CONFIGURATION_INVALID: the configuration export " + value + " is not an export");
+    }
 
     /** Revision 0 creates; the stored revision replaces; anything else is a conflict naming the stored revision. */
     @Test
@@ -97,7 +104,7 @@ class StudioDeploymentEnvironmentsTest {
         AtomicInteger failing = new AtomicInteger();
         StudioDeploymentEnvironments flaky = new StudioDeploymentEnvironments(state, () -> {
             if (failing.get() > 0) throw new IllegalStateException("unable to write Studio state");
-        }, Clock.fixed(NOW, ZoneOffset.UTC), () -> List.of("k8s", "local-compose"));
+        }, Clock.fixed(NOW, ZoneOffset.UTC), () -> List.of("k8s", "local-compose"), StudioDeploymentEnvironmentsTest::exportCheck);
 
         failing.set(1);
         assertThatThrownBy(() -> flaky.save("tenant-a", "local", request(0, target("local-compose"))))
@@ -258,6 +265,35 @@ class StudioDeploymentEnvironmentsTest {
                 .isInstanceOfSatisfying(StudioDeploymentEnvironments.Invalid.class, invalid -> assertThat(invalid.problems())
                         .extracting(StudioDeploymentEnvironments.Problem::path)
                         .contains("target.options.secretStore.mode", "target.options.secretStore.componentSecrets"));
+    }
+
+    /**
+     * A bound configuration export is checked at save, by reference or as an operator folder, and its problem is named at
+     * the option's field path; binding both forms at once is refused by the one-input rule, without a check.
+     */
+    @Test
+    void aBoundConfigurationExportIsCheckedAtSave() {
+        String good = "sha256:" + "a".repeat(64);
+        String other = "sha256:" + "b".repeat(64);
+        assertThat(environments.save("tenant-a", "by-reference", request(0, target("k8s", Map.of("runtimeInput.configurationPath", good))))
+                .revision()).isEqualTo(1);
+        assertThat(environments.save("tenant-a", "by-folder", request(0, target("local-compose", Map.of("configurationPath", "/exports/good"))))
+                .revision()).isEqualTo(1);
+        assertThatThrownBy(() -> environments.save("tenant-a", "other", request(0, target("k8s", Map.of("runtimeInput.configurationPath", other)))))
+                .isInstanceOfSatisfying(StudioDeploymentEnvironments.Invalid.class, invalid -> assertThat(invalid.problems())
+                        .containsExactly(new StudioDeploymentEnvironments.Problem("target.options.runtimeInput.configurationPath",
+                                "CONFIGURATION_INVALID: the configuration export " + other + " is not an export")));
+        assertThatThrownBy(() -> environments.save("tenant-a", "folder", request(0, target("local-compose", Map.of("configurationPath", "/exports/bad")))))
+                .isInstanceOfSatisfying(StudioDeploymentEnvironments.Invalid.class, invalid -> assertThat(invalid.problems())
+                        .extracting(StudioDeploymentEnvironments.Problem::path).containsExactly("target.options.configurationPath"));
+        assertThatThrownBy(() -> environments.save("tenant-a", "both", request(0, target("local-compose",
+                Map.of("configurationPath", "/exports/bad", "runtimeInput.configurationPath", good)))))
+                .isInstanceOfSatisfying(StudioDeploymentEnvironments.Invalid.class, invalid -> assertThat(invalid.problems())
+                        .extracting(StudioDeploymentEnvironments.Problem::path).containsExactly("target.options.runtimeInput.configurationPath"));
+    }
+
+    private static StudioDeploymentEnvironment.Target target(String kind, Map<String, String> options) {
+        return new StudioDeploymentEnvironment.Target(kind, "local", null, null, options, List.of());
     }
 
     private static StudioDeploymentEnvironmentRequest request(long expectedRevision, StudioDeploymentEnvironment.Target target) {

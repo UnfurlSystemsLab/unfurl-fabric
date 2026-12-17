@@ -73,7 +73,8 @@ class DeploymentWorkerTest {
         var profiles = new StudioDeploymentWorkers(root, List.of(new StudioDeploymentWorkers.Profile("worker", URI.create("https://localhost"),
                 root.resolve("token"), false, Set.of("test-target"))));
         assertThat(profiles.descriptor(local.descriptor()).inputs()).extracting(DeploymentAdapter.Input::key).contains("executionWorker");
-        assertThat(profiles.select(local, "tenant", "dev", target(Map.of()))).isSameAs(local);
+        // Without a worker the local adapter runs, decorated only to report an unobservable seed (fabric HLD 9.3).
+        assertThat(profiles.select(local, "tenant", "dev", target(Map.of())).descriptor()).isEqualTo(local.descriptor());
         assertThatThrownBy(() -> profiles.select(local, "tenant", "dev", target(Map.of("executionWorker", "missing"))))
                 .hasMessageContaining("not installed");
         assertThat(profiles.select(local, "tenant", "dev", target(Map.of("executionWorker", "worker")))) .isNotSameAs(local);

@@ -67,6 +67,48 @@ class StudioServerTest {
         }
     }
 
+    /**
+     * Configuration export routes (LLD-fabric-studio-api, Authored configuration export): never cached; an empty list, an
+     * unknown reference 404 (record and content), a malformed reference or request 400, an unknown environment refused,
+     * an unsupported method 405; and, with tenant membership enforced, only a platform-authorized operator gets through.
+     */
+    @Test void configurationExportRoutesAreScopedAndRefuseWhatTheyCannotServe(@TempDir Path root) throws Exception {
+        var service = new StudioCatalogService(new StudioStateStore(root.resolve("state.json")), null);
+        String unknown = "/studio/tenants/tenant-a/configuration-exports/sha256:" + "0".repeat(64);
+        String start = "/studio/tenants/tenant-a/deployment-environments/missing/deployments/" + java.util.UUID.randomUUID() + "/configuration-exports";
+        try (var server = started(service)) {
+            var list = get(server, "/studio/tenants/tenant-a/configuration-exports");
+            assertThat(list.statusCode()).isEqualTo(200);
+            assertThat(list.body()).isEqualTo("[]");
+            assertThat(list.headers().firstValue("Cache-Control")).hasValue("no-store");
+            assertThat(get(server, unknown).statusCode()).isEqualTo(404);
+            assertThat(get(server, unknown + "/content").statusCode()).isEqualTo(404);
+            assertThat(get(server, "/studio/tenants/tenant-a/configuration-exports/not-a-reference").statusCode()).isEqualTo(400);
+            var missing = post(server, start, "{\"operationId\":\"" + java.util.UUID.randomUUID() + "\"}");
+            assertThat(missing.statusCode()).isEqualTo(400);
+            assertThat(missing.body()).contains("Unknown environment");
+            assertThat(post(server, start, "{\"operationId\":\"" + java.util.UUID.randomUUID() + "\",\"origin\":\"x\"}").statusCode())
+                    .as("unknown request fields are refused").isEqualTo(400);
+            assertThat(post(server, "/studio/tenants/tenant-a/configuration-exports", "{}").statusCode()).isEqualTo(405);
+        }
+        String beforeHeader = System.getProperty("unfurl.studio.requireTenantHeader");
+        String beforeOperators = System.getProperty("unfurl.studio.deployment.operators");
+        try {
+            System.setProperty("unfurl.studio.requireTenantHeader", "true"); System.setProperty("unfurl.studio.deployment.operators", "operator");
+            try (var server = started(service)) {
+                for (String user : List.of("viewer", "operator")) {
+                    var response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(uri(server, "/studio/tenants/tenant-a/configuration-exports"))
+                            .header("X-Unfurl-Tenant", "tenant-a").header("X-Unfurl-User", user).header("X-Unfurl-Tenant-Memberships", "tenant-a")
+                            .GET().build(), HttpResponse.BodyHandlers.ofString());
+                    assertThat(response.statusCode()).isEqualTo(user.equals("operator") ? 200 : 403);
+                }
+            }
+        } finally {
+            if (beforeHeader == null) System.clearProperty("unfurl.studio.requireTenantHeader"); else System.setProperty("unfurl.studio.requireTenantHeader", beforeHeader);
+            if (beforeOperators == null) System.clearProperty("unfurl.studio.deployment.operators"); else System.setProperty("unfurl.studio.deployment.operators", beforeOperators);
+        }
+    }
+
     /** Recovery requires membership and platform operator permission before any journal lookup or mutation. */
     @Test void authorizesUncertainOperationRecovery(@TempDir Path dir) throws Exception {
         String header = System.getProperty("unfurl.studio.requireTenantHeader"), operators = System.getProperty("unfurl.studio.deployment.operators");

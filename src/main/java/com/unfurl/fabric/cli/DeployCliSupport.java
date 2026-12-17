@@ -39,7 +39,22 @@ import java.util.Map;
 
 final class DeployCliSupport {
 
+    /**
+     * Emits one target. With {@code --configuration <zip>} (Fabric HLD-authored-configuration-export section 11), the
+     * export is unpacked under the runtime-input bounds into a private temporary folder, threaded as
+     * {@code configurationPath}, checked and placed by the emitter (section 8), and the folder is deleted afterwards: the
+     * emitted plan holds the delivered copy.
+     */
     static EmitOutcome emit(CliArgs args) {
+        Path configuration = configuration(args);
+        try {
+            return emit(args, configuration);
+        } finally {
+            discard(configuration);
+        }
+    }
+
+    private static EmitOutcome emit(CliArgs args, Path configuration) {
         Path outDir = args.requiredPath("out");
         Path contractPath = args.requiredPath("contract");
         Path profilePath = args.requiredPath("profile");
@@ -58,7 +73,8 @@ final class DeployCliSupport {
                 trustKeysPath,
                 args.optionalPath("flow-config"),
                 args.optionalPath("flow-secrets"),
-                ServiceMountOptions.parse(args.all("service-config"), args.all("service-secrets")));
+                ServiceMountOptions.parse(args.all("service-config"), args.all("service-secrets")),
+                configuration);
         validateStudioSecrets(args, target);
         EmitterConfig config = new EmitterConfig(target, target.options(), true);
         DeployEmitter backend = new EmitterBootstrap().create(config);
@@ -72,7 +88,17 @@ final class DeployCliSupport {
         return new EmitOutcome(outDir, target, backend, result);
     }
 
+    /** Emits every target of a stitch; {@code --configuration} as for {@link #emit(CliArgs)}, the same export for each. */
     static StitchOutcome stitch(CliArgs args) {
+        Path configuration = configuration(args);
+        try {
+            return stitch(args, configuration);
+        } finally {
+            discard(configuration);
+        }
+    }
+
+    private static StitchOutcome stitch(CliArgs args, Path configuration) {
         Path outDir = args.requiredPath("out");
         Path contractPath = args.requiredPath("contract");
         Path profilePath = args.requiredPath("profile");
@@ -92,7 +118,8 @@ final class DeployCliSupport {
                         trustKeysPath,
                         args.optionalPath("flow-config"),
                         args.optionalPath("flow-secrets"),
-                        ServiceMountOptions.parse(args.all("service-config"), args.all("service-secrets"))))
+                        ServiceMountOptions.parse(args.all("service-config"), args.all("service-secrets")),
+                        configuration))
                 .toList();
         VerificationKeySet keys = new TrustKeyDirectoryLoader().load(trustKeysPath);
         StitchResult result = new StitchDriver().stitch(new StitchRequest(
@@ -114,8 +141,9 @@ final class DeployCliSupport {
      * emit-plan preview thread their paths with. The catalog folder becomes {@code componentArtifactsPath} for the
      * admitted-component overlay (HLD-in-process-component-hosting §8); {@code --flow-config} and {@code --flow-secrets}
      * become Flow's operator mounts (HLD-needs-driven-identity §8; emitter HLD-E §4.0a); {@code --service-config} and
-     * {@code --service-secrets} become each declared service's mounts (emitter HLD-E §4.0d). The per-kind rules
-     * (local compose receives every path, k8s only the composition-part inputs) are the builder's.
+     * {@code --service-secrets} become each declared service's mounts (emitter HLD-E §4.0d); the unpacked
+     * {@code --configuration} export becomes {@code configurationPath} (HLD-authored-configuration-export §11). The
+     * per-kind rules (local compose receives every path, k8s only the composition-part inputs) are the builder's.
      */
     static DeploymentTarget withRuntimePaths(
             DeploymentTarget target,
@@ -129,7 +157,8 @@ final class DeployCliSupport {
             Path trustKeysPath,
             Path flowConfig,
             Path flowSecrets,
-            Map<String, String> serviceMounts) {
+            Map<String, String> serviceMounts,
+            Path configuration) {
         return EmitTargetInputs.forTarget(target)
                 .contract(contract)
                 .profile(profile)
@@ -142,7 +171,46 @@ final class DeployCliSupport {
                 .flowConfig(flowConfig)
                 .flowSecrets(flowSecrets)
                 .serviceMounts(serviceMounts)
+                .configuration(configuration)
                 .build();
+    }
+
+    /**
+     * Adapter: unpacks {@code --configuration <zip>} into a private temporary folder under the runtime-input bounds
+     * ({@link com.unfurl.fabric.deploy.RuntimeInputArchive}), the rules Studio stores an export under.
+     *
+     * @return the unpacked folder, or {@code null} without the option
+     */
+    private static Path configuration(CliArgs args) {
+        Path zip = args.optionalPath("configuration");
+        if (zip == null) return null;
+        if (!Files.isRegularFile(zip)) {
+            throw FabricCliException.usage("--configuration must name a configuration export ZIP: " + zip);
+        }
+        Path scratch = null;
+        try {
+            long size = Files.size(zip);
+            if (size == 0 || size > com.unfurl.fabric.deploy.RuntimeInputArchive.MAX_ARCHIVE) {
+                throw FabricCliException.usage("--configuration " + zip + " must be 1..16 MiB");
+            }
+            scratch = Files.createTempDirectory("fabric-configuration-");
+            return com.unfurl.fabric.deploy.RuntimeInputArchive.extract(Files.readAllBytes(zip), Files.createDirectory(scratch.resolve("export")));
+        } catch (IOException invalid) {
+            discard(scratch == null ? null : scratch.resolve("export"));
+            throw FabricCliException.usage("CONFIGURATION_INVALID: --configuration " + zip + " is not a valid export archive: "
+                    + invalid.getMessage());
+        }
+    }
+
+    /** Deletes the temporary folder {@link #configuration} made, the {@code export} folder's parent. */
+    private static void discard(Path configuration) {
+        if (configuration == null) return;
+        try {
+            com.unfurl.fabric.deploy.DeploymentWorkspace.deleteTree(configuration.getParent());
+        } catch (IOException undeleted) {
+            throw FabricCliException.runtime("unable to delete the unpacked configuration export "
+                    + configuration.getParent() + ": " + undeleted.getMessage());
+        }
     }
 
     /**

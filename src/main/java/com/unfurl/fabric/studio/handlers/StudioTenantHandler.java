@@ -102,6 +102,43 @@ public final class StudioTenantHandler {
                         : service.deploymentHistory(route.tenantId(), secretRoute[1]));
                 return;
             }
+            // Authored configuration export (LLD-fabric-studio-api): the same operator authorization as deployment.
+            boolean startExport = secretRoute.length == 5 && "deployment-environments".equals(secretRoute[0])
+                    && "deployments".equals(secretRoute[2]) && "configuration-exports".equals(secretRoute[4]);
+            if (startExport || "configuration-exports".equals(secretRoute[0])) {
+                exchange.getResponseHeaders().set("Cache-Control", "no-store");
+                var allowed = deploymentAccess(exchange, route.tenantId());
+                if (!allowed.allowed()) { write(exchange, 403, Map.of("error", allowed.reason())); return; }
+                try {
+                    if (startExport && "POST".equals(exchange.getRequestMethod())) {
+                        byte[] body = exchange.getRequestBody().readNBytes(4097);
+                        if (body.length > 4096) throw new IllegalArgumentException("Configuration export request too large");
+                        write(exchange, 202, service.startConfigurationExport(route.tenantId(), secretRoute[1], secretRoute[3],
+                                mapper.copy().enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                                        .readValue(body, StudioCatalogService.ConfigurationExportRequest.class))); return;
+                    }
+                    if (!startExport && "GET".equals(exchange.getRequestMethod())) {
+                        if (secretRoute.length == 1) { write(exchange, 200, service.configurationExports(route.tenantId())); return; }
+                        if (secretRoute.length == 2) { write(exchange, 200, service.configurationExport(route.tenantId(), secretRoute[1])); return; }
+                        if (secretRoute.length == 3 && "content".equals(secretRoute[2])) {
+                            byte[] archive = service.configurationExportContent(route.tenantId(), secretRoute[1]);
+                            exchange.getResponseHeaders().set("Content-Type", "application/zip");
+                            exchange.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"configuration-export-"
+                                    + secretRoute[1].substring(7, 19) + ".zip\"");
+                            exchange.sendResponseHeaders(200, archive.length);
+                            exchange.getResponseBody().write(archive);
+                            exchange.close();
+                            return;
+                        }
+                    }
+                } catch (java.util.NoSuchElementException unknown) {
+                    write(exchange, 404, Map.of("error", "Unknown configuration export")); return;
+                } catch (IllegalArgumentException refused) {
+                    boolean conflict = refused.getMessage() != null && refused.getMessage().startsWith("DEPLOYMENT_ID_CONFLICT");
+                    write(exchange, conflict ? 409 : 400, Map.of("error", String.valueOf(refused.getMessage()))); return;
+                }
+                write(exchange, 405, Map.of("error", "Unsupported configuration export route or method")); return;
+            }
             if (secretRoute.length >= 3 && "deployment-environments".equals(secretRoute[0])
                     && ("functional-tests".equals(secretRoute[2]) || "functional-test-capabilities".equals(secretRoute[2]))) {
                 exchange.getResponseHeaders().set("Cache-Control", "no-store");

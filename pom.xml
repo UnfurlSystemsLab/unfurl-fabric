@@ -243,6 +243,14 @@
             <groupId>com.unfurl.deploy</groupId>
             <artifactId>emitter-spi</artifactId>
         </dependency>
+        <!-- The emitter's shared configuration-export fixture: really signed frozen roots and exports. -->
+        <dependency>
+            <groupId>com.unfurl.deploy</groupId>
+            <artifactId>emitter-spi</artifactId>
+            <version>${deploy-emitter.version}</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>com.unfurl.deploy</groupId>
             <artifactId>emitter-core</artifactId>

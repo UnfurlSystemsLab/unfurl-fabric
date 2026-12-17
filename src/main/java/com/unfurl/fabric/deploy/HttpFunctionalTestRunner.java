@@ -82,7 +82,7 @@ public final class HttpFunctionalTestRunner implements FunctionalTestRunner {
                 if (test.body() != null) request.header("Content-Type", "application/json");
                 if (!test.unauthenticated() && endpoint.bearerTokenFile() != null) request.header("Authorization", "Bearer " + token(endpoint));
                 request.method(test.method(), test.body() == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(test.body()));
-                var future = client.sendAsync(request.build(), info -> new BoundedBody());
+                var future = client.sendAsync(request.build(), info -> new BoundedResponseBody(1048576));
                 HttpResponse<byte[]> response;
                 try { response = future.get(test.timeoutSeconds(), TimeUnit.SECONDS); }
                 finally { if (!future.isDone()) future.cancel(true); }
@@ -113,36 +113,10 @@ public final class HttpFunctionalTestRunner implements FunctionalTestRunner {
 
     /** Credential Adapter: confines private tokens and refuses oversized or header-unsafe content without echoing it. */
     private String token(Endpoint endpoint) throws Exception {
-        Path file = DeploymentWorkspace.confined(credentials, Path.of(endpoint.bearerTokenFile()));
-        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > 16384) throw new IllegalArgumentException("Test credential unavailable");
-        String value = Files.readString(file).trim();
-        if (value.isEmpty() || value.chars().anyMatch(c -> c <= 32 || c == 127)) throw new IllegalArgumentException("Test credential invalid");
-        return value;
+        return WorkerServiceEndpoints.bearerToken(credentials, endpoint);
     }
 
     /** Monotonic timing avoids wall-clock adjustments changing measured request durations. */
     private static long elapsed(long start) { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start); }
 
-    /** Subscriber Adapter: cancels oversized responses while streaming, so an untrusted server cannot exhaust worker memory. */
-    private static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]> {
-        private final CompletableFuture<byte[]> result = new CompletableFuture<>();
-        private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        private Flow.Subscription subscription;
-        /** Completes only after a bounded full body or an explicit error. */
-        public CompletionStage<byte[]> getBody() { return result; }
-        /** Requests one batch at a time to enforce the memory bound before further delivery. */
-        public void onSubscribe(Flow.Subscription subscription) { this.subscription = subscription; subscription.request(1); }
-        /** Refuses the batch before allocation if it would exceed the one-MiB response budget. */
-        public void onNext(List<ByteBuffer> items) {
-            for (ByteBuffer item : items) {
-                if ((long) bytes.size() + item.remaining() > 1048576) { subscription.cancel(); result.completeExceptionally(new java.io.IOException("Response limit")); return; }
-                byte[] chunk = new byte[item.remaining()]; item.get(chunk); bytes.writeBytes(chunk);
-            }
-            subscription.request(1);
-        }
-        /** Propagates transport failure without persisting response bytes. */
-        public void onError(Throwable failure) { result.completeExceptionally(failure); }
-        /** Publishes the bounded response to the assertion evaluator only. */
-        public void onComplete() { result.complete(bytes.toByteArray()); }
-    }
 }
