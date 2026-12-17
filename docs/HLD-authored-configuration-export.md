@@ -340,7 +340,7 @@ recorded_digest}`), and that is how Studio observes the seed:
 | `local-compose` | supported: the part's read-only folder |
 | `k8s`, generic declared parts | supported: the part's ConfigMaps |
 | `remote` | **none.** It renders no composition parts, so any export fails its emit with `CONFIGURATION_TARGET_UNSUPPORTED`. |
-| `k8s`, Foundry | **not yet.** Foundry's composition part is Compose-only (HLD-E §4.0d: a Kubernetes Foundry runs from its image's defaults). Emit refuses with `CONFIGURATION_TARGET_UNSUPPORTED`, naming Foundry, until the separate design that delivers Foundry's deployment root and part on Kubernetes lands. It is never emitted without the configuration. |
+| `k8s`, Foundry | **not yet.** Foundry's composition part is Compose-only, and a Kubernetes Foundry cannot start yet (HLD-E §4.0d; HLD-E4, proposed, designs it). Emit refuses with `CONFIGURATION_TARGET_UNSUPPORTED`, naming Foundry, until Kubernetes Foundry (HLD-E4) lands. It is never emitted without the configuration. |
 
 ## 10. Identity, both paths
 
@@ -382,5 +382,5 @@ recorded_digest}`), and that is how Studio observes the seed:
    binding and seed state. Exit: an agent created in one Compose deployment's Configurator is present after a second
    environment deploys the same contract with the export bound, in both identity paths, and a seed over existing
    configuration reports `NOT_APPLIED_STORE_NOT_EMPTY`.
-2. **Kubernetes.** After the design that delivers Foundry's deployment root and part on Kubernetes: the same exit on a
-   Kubernetes environment.
+2. **Kubernetes.** After Kubernetes Foundry (unfurl-deploy-emitter HLD-E4, proposed, its slice 1), which delivers
+   Foundry's part with its `configuration/` folder as ConfigMaps: the same exit on a Kubernetes environment.
