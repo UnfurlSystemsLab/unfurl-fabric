@@ -326,13 +326,24 @@ class FabricCliRuntimeBindingsIdentityTest {
         return CliTestFixtures.run(argv.toArray(String[]::new));
     }
 
-    /** Lookup helper: the single binding of the identity-context capability. */
+    /**
+     * Lookup helper: the identity-context bindings, one per contract (HLD-in-process-component-hosting §4.1): the root one
+     * for the composition's need, consumed by the host owner, and Foundry's edge, consumed by Foundry, the protected
+     * service. Both must carry the same provider and identity settings, which DCP's {@code IdentityBinding.from} requires;
+     * returns Foundry's.
+     */
     private static JsonNode identityBinding(JsonNode set) {
         List<JsonNode> identity = StreamSupport.stream(set.path("runtime_bindings").spliterator(), false)
                 .filter(binding -> "identity-context".equals(binding.at("/configuration/values/capability").asText()))
                 .toList();
-        assertThat(identity).hasSize(1);
-        return identity.get(0);
+        assertThat(identity).extracting(binding -> binding.at("/consumer_instance/component_uri").asText())
+                .containsExactlyInAnyOrder(new com.unfurl.fabric.compile.HostOwnerMeta(null, null, null).consumerClaimUri().toString(), FOUNDRY_URI);
+        assertThat(identity).extracting(binding -> binding.path("provider_instance")).containsOnly(identity.get(0).path("provider_instance"));
+        assertThat(identity).extracting(binding -> binding.path("configuration")).containsOnly(identity.get(0).path("configuration"));
+        JsonNode foundry = identity.stream()
+                .filter(binding -> FOUNDRY_URI.equals(binding.at("/consumer_instance/component_uri").asText())).findFirst().orElseThrow();
+        assertThat(foundry.at("/consumer_instance/instance_name").asText()).isEqualTo("urn-unfurl-test-agent-run");
+        return foundry;
     }
 
     /** Assertion helper: surfaces the command's diagnostics on failure. */

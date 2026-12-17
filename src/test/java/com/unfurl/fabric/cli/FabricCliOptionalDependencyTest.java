@@ -70,7 +70,13 @@ class FabricCliOptionalDependencyTest {
         assertThat(plan.stdout()).startsWith("EXACT").doesNotContain("optional, not provided");
 
         JsonNode children = compile(dir, catalog, needs);
-        assertThat(capabilities(children)).containsExactlyInAnyOrder("agent.run", "workflow.execute");
+        // agent.run is in the needs and Flow depends on it: a root contract for the need plus Flow's edge (HLD-in-process-
+        // component-hosting §4.1), both recording Flow in neededBy.
+        assertThat(capabilities(children)).containsExactlyInAnyOrder("agent.run", "agent.run", "workflow.execute");
+        assertThat(StreamSupport.stream(children.spliterator(), false)
+                .filter(child -> "agent.run".equals(child.at("/binding/providerCapability").asText()))
+                .map(child -> child.at("/parties/consumer/claimUri").asText()).toList())
+                .containsExactlyInAnyOrder("urn:unfurl:host", FLOW_URI);
         assertThat(child(children, "agent.run").at("/metadata/extensions/neededBy")).hasSize(1);
         assertThat(child(children, "agent.run").at("/metadata/extensions/neededBy/0").asText()).isEqualTo(FLOW_URI);
         assertThat(child(children, "workflow.execute").at("/metadata/extensions/neededBy")).isEmpty();

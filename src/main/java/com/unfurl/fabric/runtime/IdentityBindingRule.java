@@ -74,13 +74,7 @@ public final class IdentityBindingRule {
      * @return the sorted protected services, or empty when the contract predates the record (the caller must refuse it).
      */
     public static Optional<List<String>> protectedServices(CompositionContract identityContract) {
-        Object recorded = identityContract == null || identityContract.metadata() == null
-                || identityContract.metadata().extensions() == null
-                ? null : identityContract.metadata().extensions().get(ContractCompiler.EXT_NEEDED_BY);
-        if (!(recorded instanceof List<?> list) || list.stream().anyMatch(item -> !(item instanceof String))) {
-            return Optional.empty();
-        }
-        return Optional.of(list.stream().map(String.class::cast).sorted().toList());
+        return ContractCompiler.neededBy(identityContract);
     }
 
     /**

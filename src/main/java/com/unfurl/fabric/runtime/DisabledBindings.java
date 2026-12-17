@@ -16,7 +16,8 @@ import java.util.Set;
  * Value Object: the bindings an operator switches off for one deployment (HLD-api-documentation-artifacts §4.4), from
  * {@code --disable-binding <provider-claim-uri>#<capability>} or Studio's {@code disableBindings}.
  *
- * <p>Each {@link Key} disables every child binding whose contract has that provider and provider capability. The signed
+ * <p>Each {@link Key} disables every child binding whose contract has that provider and provider capability: every
+ * consumer's contract of the offer (one contract per edge, HLD-in-process-component-hosting §4.1). The signed
  * contracts never change; only the binding's {@code runtime_policy.enabled} does ({@link #apply}). The generator calls
  * {@link #problems} before building, so a malformed, unknown or identity key refuses the whole run and nothing is
  * written (Guard).

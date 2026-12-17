@@ -63,6 +63,30 @@ public final class ContractCompiler {
      */
     public static final String EXT_NEEDED_BY = "neededBy";
 
+    /**
+     * Reader for {@link #EXT_NEEDED_BY}: the claim URIs a child contract records as depending on its capability.
+     *
+     * @param contract a child contract, or null
+     * @return the sorted URIs, or empty when the contract has no well-formed record (compiled before it existed)
+     */
+    public static java.util.Optional<List<String>> neededBy(CompositionContract contract) {
+        Object recorded = contract == null || contract.metadata() == null || contract.metadata().extensions() == null
+                ? null : contract.metadata().extensions().get(EXT_NEEDED_BY);
+        if (!(recorded instanceof List<?> list) || list.stream().anyMatch(item -> !(item instanceof String))) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(list.stream().map(String.class::cast).sorted().toList());
+    }
+
+    /**
+     * Whether a child contract is a component edge (HLD-in-process-component-hosting §4.1): its consumer is one of the
+     * components that depend on its capability. A root contract's consumer, the host or the host owner, never is, because
+     * compile writes no root contract for a consumer that has an edge.
+     */
+    public static boolean isComponentEdge(CompositionContract contract) {
+        return neededBy(contract).map(uris -> uris.contains(contract.parties().consumer().claimUri().toString())).orElse(false);
+    }
+
     /** Time source for {@code compiledAt} and content-addressed ids; injectable for tests. */
     private final Clock clock;
 
@@ -84,8 +108,9 @@ public final class ContractCompiler {
      * Compile a selected candidate into a signed-shape {@link CompiledContract} contract closure.
      *
      * <p>Steps: validate inputs, deterministically sort selected entries, derive one
-     * {@link SelectionRecord} per entry, build one child DCP {@link CompositionContract} per selected
-     * provider offer, then assemble an aggregate parent whose metadata references those children.
+     * {@link SelectionRecord} per entry, build the child DCP {@link CompositionContract}s one per edge (per selected
+     * provider offer and consumer, HLD-in-process-component-hosting §4.1), then assemble an aggregate parent whose
+     * metadata references those children.
      *
      * @param candidate     the chosen composition; must contain at least one selected entry.
      * @param need          the consumer need; defaults to "no required capabilities" when null.
@@ -99,7 +124,8 @@ public final class ContractCompiler {
 
     /**
      * Compiles a candidate whose hosted in-process components have been placed (HLD-in-process-component-hosting §4,
-     * §5). A hosted entry's child contracts name its host as consumer and pin its companions in
+     * §5). A hosted entry's root contracts name its host as consumer, its component edges their consumer, which must
+     * run on the same host ({@code HOST_PLACEMENT_INVALID} otherwise); its contracts pin its companions in
      * {@code companionArtifacts}; every pinned artifact must keep clear of the host's shared API packages
      * ({@code COMPANION_SHADOWS_SHARED_API} otherwise, which the host would refuse at startup).
      *
@@ -126,7 +152,7 @@ public final class ContractCompiler {
         for (CatalogEntry entry : entries) {
             hosted.placement(entry).ifPresent(placement -> HostedArtifactCheck.requireClearOfSharedApi(entry, placement));
         }
-        List<CompositionContract> childContracts = childContracts(entries, hostOwnerMeta, hosted, compiledAt);
+        List<CompositionContract> childContracts = childContracts(entries, need, hostOwnerMeta, hosted, compiledAt);
         CompositionContract contract = aggregateContract(candidate, hostOwnerMeta, childContracts, audit);
         return new CompiledContract(contract, childContracts, selections, audit, null, null, null);
     }
@@ -178,45 +204,112 @@ public final class ContractCompiler {
     /**
      * Composite assembler: creates one child composition contract for each selected provider offer.
      *
+     * <p>Builder, one contract per edge (HLD-in-process-component-hosting §4.1; DCP HLD-C §6.1): for each offer, one
+     * contract per other selected entry that depends on its capability, naming that entry as consumer, and one root
+     * contract when the needs ask for the capability or nothing selected depends on it, naming the host (for a placed
+     * provider) or the {@link HostOwnerMeta} consumer. A component edge of a placed provider must stay on its host
+     * (§4.2); every edge that does not is collected into one {@code HOST_PLACEMENT_INVALID}.
+     *
      * @param entries       deterministic selected entries.
+     * @param need          the composition's need, whose required and optional capabilities are root needs.
      * @param hostOwnerMeta consumer/host identity metadata.
+     * @param hosted        the placement of each hosted entry.
      * @param compiledAt    compile timestamp used in content-addressed ids and provenance.
-     * @return immutable list of child contracts.
+     * @return immutable list of child contracts, per offer the root contract first, then one per consumer in entry order.
+     * @throws ContractCompileException for an entry without offers, or {@code HOST_PLACEMENT_INVALID} listing every
+     *                                  component edge whose consumer runs off its provider's host.
      */
     private static List<CompositionContract> childContracts(
             List<CatalogEntry> entries,
+            Need need,
             HostOwnerMeta hostOwnerMeta,
             HostedComponents hosted,
             Instant compiledAt
     ) {
+        java.util.Set<String> rootCapabilities = new java.util.HashSet<>();
+        java.util.stream.Stream.concat(need.requiredCapabilities().stream(), need.optionalCapabilities().stream())
+                .map(com.unfurl.fabric.needs.CapabilityRequirement::capability)
+                .forEach(rootCapabilities::add);
+        Party ownerConsumer = new Party(hostOwnerMeta.consumerClaimUri(), hostOwnerMeta.consumerClaimVersion());
         List<CompositionContract> contracts = new ArrayList<>();
+        List<String> misplaced = new ArrayList<>();
         for (CatalogEntry entry : entries) {
             List<Offer> offers = sortedOffers(entry);
             if (offers.isEmpty()) {
                 throw new ContractCompileException(
                         "selected entry has no offers to bind: " + entry.artifact().coordinates());
             }
+            java.util.Optional<HostedComponents.Placement> placement = hosted.placement(entry);
             for (Offer offer : offers) {
-                contracts.add(childContract(entry, offer, neededBy(entries, entry, offer.capability()), hostOwnerMeta,
-                        hosted.placement(entry), compiledAt));
+                List<CatalogEntry> consumers = dependents(entries, entry, offer.capability());
+                List<String> neededBy = consumers.stream()
+                        .map(consumer -> consumer.claimDescriptor().claim().identity().uri().toString())
+                        .sorted().distinct().toList();
+                // A hosted component's root consumer is its host (DCP HLD-C §6.1 rule 7); otherwise the host owner.
+                Party root = placement.map(HostedComponents.Placement::consumer).orElse(ownerConsumer);
+                // One contract per edge: when the root consumer is itself a dependent, its edge contract already
+                // serves it, and a second contract for the same offer and consumer would be refused by DCP.
+                boolean rootIsDependent = consumers.stream().map(ContractCompiler::identityOf).anyMatch(root::equals);
+                if ((rootCapabilities.contains(offer.capability()) || consumers.isEmpty()) && !rootIsDependent) {
+                    contracts.add(childContract(entry, offer, neededBy, root, false, hostOwnerMeta, compiledAt));
+                }
+                for (CatalogEntry consumer : consumers) {
+                    Party party = identityOf(consumer);
+                    placement.flatMap(provided -> offHost(provided, consumer, hosted))
+                            .ifPresent(where -> misplaced.add(entry.claimDescriptor().claim().identity().uri() + " ("
+                                    + offer.capability() + ") is in-process on "
+                                    + HostedComponents.describe(placement.get().host()) + " but its consumer "
+                                    + party.claimUri() + " runs " + where));
+                    contracts.add(childContract(entry, offer, neededBy, party, true, hostOwnerMeta, compiledAt));
+                }
             }
+        }
+        if (!misplaced.isEmpty()) {
+            throw new ContractCompileException("HOST_PLACEMENT_INVALID: " + String.join("; ", misplaced)
+                    + "; place each consumer on its in-process provider's host");
         }
         return List.copyOf(contracts);
     }
 
+    /** A selected entry's packaged claim identity, the consumer party of the contracts that serve its needs. */
+    private static Party identityOf(CatalogEntry entry) {
+        var identity = entry.claimDescriptor().claim().identity();
+        return new Party(identity.uri(), identity.version());
+    }
+
     /**
-     * Dependency index: the claim URIs of the other selected entries whose claim dependencies name {@code capability} (by the
-     * dependency URI's capability name, whatever its owner marker), sorted and distinct so the contract stays deterministic.
-     * Needs and optional dependencies both count: an optional dependency whose provider is selected is an ordinary edge
-     * (HLD-unfurl-fabric, Core Flow steps 3 and 7).
+     * Placement rule for a component edge (HLD-in-process-component-hosting §4.2): an in-process provider is handed to
+     * its consumer inside one host, so the consumer must be that host's own entry or an entry placed on the same host.
+     *
+     * @return empty when the consumer runs on the provider's host; otherwise where it runs, for the refusal
+     */
+    private static java.util.Optional<String> offHost(HostedComponents.Placement provided, CatalogEntry consumer,
+                                                      HostedComponents hosted) {
+        if (identityOf(consumer).equals(provided.consumer())) {
+            return java.util.Optional.empty();
+        }
+        java.util.Optional<HostedComponents.Placement> own = hosted.placement(consumer);
+        if (own.isEmpty()) {
+            return java.util.Optional.of("as a service of its own");
+        }
+        return own.get().consumer().equals(provided.consumer())
+                ? java.util.Optional.empty()
+                : java.util.Optional.of("on " + HostedComponents.describe(own.get().host()));
+    }
+
+    /**
+     * Dependency index: the other selected entries whose claim dependencies name {@code capability} (by the dependency
+     * URI's capability name, whatever its owner marker), in the deterministic entry order. Needs and optional dependencies
+     * both count: an optional dependency whose provider is selected is an ordinary edge (HLD-unfurl-fabric, Core Flow
+     * steps 3 and 7). Each is the consumer of one contract of the offer, and their claim URIs are its {@code neededBy}.
      *
      * @param entries    deterministic selected entries.
      * @param provider   the entry offering the capability, excluded from its own consumers.
      * @param capability the offered capability.
-     * @return the consumers' claim URIs; empty when no other selected component depends on it.
+     * @return the consumers; empty when no other selected component depends on it.
      */
-    private static List<String> neededBy(List<CatalogEntry> entries, CatalogEntry provider, String capability) {
-        java.util.TreeSet<String> consumers = new java.util.TreeSet<>();
+    private static List<CatalogEntry> dependents(List<CatalogEntry> entries, CatalogEntry provider, String capability) {
+        List<CatalogEntry> consumers = new ArrayList<>();
         for (CatalogEntry entry : entries) {
             var dependencies = entry.claimDescriptor().claim().dependencies();
             if (entry == provider || dependencies == null) {
@@ -225,7 +318,7 @@ public final class ContractCompiler {
             boolean depends = java.util.stream.Stream.concat(dependencies.needs().stream(), dependencies.optional().stream())
                     .anyMatch(dep -> dep != null && capability.equals(CandidateValidator.capabilityNameFromDependencyUri(dep)));
             if (depends) {
-                consumers.add(entry.claimDescriptor().claim().identity().uri().toString());
+                consumers.add(entry);
             }
         }
         return List.copyOf(consumers);
@@ -237,16 +330,20 @@ public final class ContractCompiler {
      * @param entry         selected catalog entry.
      * @param offer         selected entry offer.
      * @param neededBy      claim URIs of the other selected components that depend on the offer (see {@link #EXT_NEEDED_BY}).
-     * @param hostOwnerMeta consumer/host identity metadata.
+     * @param consumer      the contract's consumer party: the consuming component for a component edge, the host or the
+     *                      host owner for a root contract (§4.1).
+     * @param edge          whether this is a component edge, whose id also hashes its consumer.
+     * @param hostOwnerMeta consumer/host identity metadata, for provenance.
      * @param compiledAt    compile timestamp used in id/provenance.
-     * @return child composition contract for the offer.
+     * @return child composition contract for the offer and consumer.
      */
     private static CompositionContract childContract(
             CatalogEntry entry,
             Offer offer,
             List<String> neededBy,
+            Party consumer,
+            boolean edge,
             HostOwnerMeta hostOwnerMeta,
-            java.util.Optional<HostedComponents.Placement> placement,
             Instant compiledAt
     ) {
         String capability = requireOfferCapability(entry, offer);
@@ -266,12 +363,8 @@ public final class ContractCompiler {
                     .map(companion -> Map.<String, Object>of("coordinates", companion.coordinates(), "sha256", companion.sha256()))
                     .toList());
         }
-        // A hosted component's consumer is its host (DCP HLD-C §6.1 rule 7); every other edge keeps the host owner.
-        Party consumer = placement.map(HostedComponents.Placement::consumer)
-                .orElseGet(() -> new Party(hostOwnerMeta.consumerClaimUri(), hostOwnerMeta.consumerClaimVersion()));
-
         return new CompositionContract(
-                childContractId(entry, offer, compiledAt),
+                childContractId(entry, offer, edge ? consumer : null, compiledAt),
                 "0.1.0",
                 new Parties(
                         consumer,
@@ -472,14 +565,16 @@ public final class ContractCompiler {
     }
 
     /**
-     * Compute a child contract id from the selected artifact, provider offer, binding mode, and time.
+     * Compute a child contract id from the selected artifact, provider offer, binding mode, consumer and time. A root
+     * contract's seed is unchanged; a component edge appends its consumer, so each consumer's contract has its own id.
      *
      * @param entry selected catalog entry.
      * @param offer selected provider offer.
+     * @param consumer the consuming component of a component edge; null for a root contract.
      * @param compiledAt compile timestamp.
      * @return deterministic child contract URI.
      */
-    private static URI childContractId(CatalogEntry entry, Offer offer, Instant compiledAt) {
+    private static URI childContractId(CatalogEntry entry, Offer offer, Party consumer, Instant compiledAt) {
         String seed = entry.artifact().coordinates()
                 + "|" + entry.artifact().sha256()
                 + "|" + entry.claimDescriptor().claimHash()
@@ -487,7 +582,8 @@ public final class ContractCompiler {
                 + "|" + offer.capability()
                 + "|" + offer.version()
                 + "|" + entry.metadata().binding().defaultMode()
-                + "|" + compiledAt;
+                + "|" + compiledAt
+                + (consumer == null ? "" : "|consumer=" + consumer.claimUri() + "@" + consumer.claimVersion());
         return URI.create("urn:unfurl:fabric:contract:child:"
                 + sha256Hex(seed.getBytes(StandardCharsets.UTF_8)));
     }

@@ -11,6 +11,7 @@ import com.unfurl.dcp.runtimebinding.ConsumerInstance;
 import com.unfurl.dcp.runtimebinding.DeploymentControls;
 import com.unfurl.dcp.runtimebinding.DeploymentKind;
 import com.unfurl.dcp.runtimebinding.Lifecycle;
+import com.unfurl.dcp.runtimebinding.ProviderHost;
 import com.unfurl.dcp.runtimebinding.ProviderInstance;
 import com.unfurl.dcp.runtimebinding.RuntimeBinding;
 import com.unfurl.dcp.runtimebinding.RuntimeBindingCodec;
@@ -25,6 +26,7 @@ import com.unfurl.dcp.validation.Severity;
 import com.unfurl.deployment.plan.BindingPlan;
 import com.unfurl.fabric.catalog.CatalogEntry;
 import com.unfurl.fabric.catalog.SelectedCatalogEntries;
+import com.unfurl.fabric.compile.HostedComponents;
 import com.unfurl.fabric.signing.SignedFabricContract;
 
 import java.net.URI;
@@ -350,7 +352,7 @@ public final class RuntimeBindingSetGenerator {
             return identityBinding(contract, plan, options);
         }
         if (isHosted(contract, plan)) {
-            return hostedBinding(contract, options);
+            return hostedBinding(contract, plan, selected, options);
         }
         String capability = contract.binding().providerCapability();
         boolean external = externalProtocol(contract, selected);
@@ -506,7 +508,7 @@ public final class RuntimeBindingSetGenerator {
                 new ConsumerInstance(
                         contract.parties().consumer().claimUri(),
                         contract.parties().consumer().claimVersion(),
-                        "flowfoundry-host"),
+                        consumerInstanceName(contract)),
                 new RuntimePolicy(true, options.timeoutMs(), options.telemetryNamespace(), true),
                 configuration,
                 new DeploymentControls(Map.of(
@@ -573,7 +575,7 @@ public final class RuntimeBindingSetGenerator {
 
     /**
      * Whether a child contract's provider is hosted in-process by another runtime: its binding-plan entry has a host
-     * (HLD-D §6.2a). Such a contract already names that host as consumer (HLD-in-process-component-hosting §4).
+     * (HLD-D §6.2a). Its root contracts name that host as consumer, its component edges their consumer (HLD-in-process-component-hosting §4, §4.1).
      */
     private boolean isHosted(CompositionContract contract, BindingPlan plan) {
         if (plan == null || contract.metadata() == null) return false;
@@ -585,11 +587,16 @@ public final class RuntimeBindingSetGenerator {
 
     /**
      * Leaf assembler for a hosted in-process provider (HLD-in-process-component-hosting §6): {@code IN_PROCESS} with no
-     * base URL and no endpoint reference, consumed by the host (whose instance name is its claim slug), carrying only the
-     * deployment layer of the component's configuration. Packaged defaults stay in the pinned jar, where the host reads
-     * them. The deployment values were validated against the packaged schema before generation.
+     * base URL and no endpoint reference, consumed by the contract's consumer (whose instance name is its claim slug),
+     * carrying only the deployment layer of the component's configuration. Packaged defaults stay in the pinned jar,
+     * where the host reads them. The deployment values were validated against the packaged schema before generation.
+     *
+     * <p>A component edge (§4.1), whose consumer is another component on the same host, names that host in
+     * {@code provider_instance.host} (DCP HLD-C2 C). A root contract's consumer is the host itself, so it carries no
+     * {@code host} and keeps the bytes it had before placement was written.
      */
-    private RuntimeBinding hostedBinding(CompositionContract contract, Options options) {
+    private RuntimeBinding hostedBinding(CompositionContract contract, BindingPlan plan, SelectedCatalogEntries selected,
+                                         Options options) {
         Configuration deployment = options.componentConfiguration()
                 .getOrDefault(contract.parties().provider().claimUri(), new Configuration(Map.of()));
         RuntimeBinding binding = binding(
@@ -602,12 +609,32 @@ public final class RuntimeBindingSetGenerator {
                 deployment,
                 childMetadata(contract),
                 options);
+        ProviderInstance provider = binding.providerInstance();
+        com.unfurl.dcp.contract.Party host = hostOf(contract, plan, selected);
+        ProviderHost placement = host.equals(contract.parties().consumer())
+                ? null : new ProviderHost(host.claimUri(), host.claimVersion());
         return new RuntimeBinding(binding.bindingId(), binding.contractId(), binding.contractVersion(), binding.targetEnvironment(),
-                binding.providerInstance(),
+                new ProviderInstance(provider.componentUri(), provider.componentVersion(), provider.instanceName(),
+                        provider.deploymentKind(), provider.baseUrl(), provider.baseUrlRef(), provider.credentialsRef(), placement),
                 new ConsumerInstance(contract.parties().consumer().claimUri(), contract.parties().consumer().claimVersion(),
                         slug(contract.parties().consumer().claimUri().toString())),
                 binding.runtimePolicy(), binding.configuration(), binding.deploymentControls(), binding.lifecycle(),
                 binding.metadata());
+    }
+
+    /**
+     * The claim identity of the host a hosted contract's provider is placed on: the host entry's packaged claim, or the
+     * policy's external identity, projected exactly as compile projected it ({@link HostedComponents#from}).
+     *
+     * @throws IllegalStateException when the provider has no placement, which {@link #isHosted} already ruled out
+     */
+    private static com.unfurl.dcp.contract.Party hostOf(CompositionContract contract, BindingPlan plan,
+                                                        SelectedCatalogEntries selected) {
+        CatalogEntry provider = selected.forContract(contract).orElseThrow(() -> new IllegalStateException(
+                "the hosted provider of " + contract.contractId() + " is not among the contract's selections"));
+        return HostedComponents.from(selected.entries(), plan).placement(provider)
+                .map(HostedComponents.Placement::consumer)
+                .orElseThrow(() -> new IllegalStateException("the hosted provider of " + contract.contractId() + " has no placement"));
     }
 
     /**
@@ -625,6 +652,16 @@ public final class RuntimeBindingSetGenerator {
         return URI.create(options.bindingIdPrefix()
                 + ":" + slug(contract.binding().providerCapability())
                 + ":" + shortHash(contract.contractId().toString()));
+    }
+
+    /**
+     * Instance-name helper for the consumer side (HLD-in-process-component-hosting §4.3): a component edge names its
+     * consuming component by claim slug; a root contract is consumed by the host owner's instance, {@code flowfoundry-host}.
+     * Hosted bindings name every consumer by slug instead, since there the root consumer is the host component itself.
+     */
+    private static String consumerInstanceName(CompositionContract contract) {
+        return com.unfurl.fabric.compile.ContractCompiler.isComponentEdge(contract)
+                ? slug(contract.parties().consumer().claimUri().toString()) : "flowfoundry-host";
     }
 
     /**
