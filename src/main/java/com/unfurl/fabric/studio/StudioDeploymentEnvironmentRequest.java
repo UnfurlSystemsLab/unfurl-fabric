@@ -9,7 +9,14 @@ package com.unfurl.fabric.studio;
  * @param expectedRevision the revision the editor last read, or 0 to create.
  * @param target           where the environment runs.
  * @param bindings         the runtime-binding inputs.
+ * @param secretStore      the environment's secret store and component secret lists (HLD-E3), or null for none.
  */
 public record StudioDeploymentEnvironmentRequest(long expectedRevision, StudioDeploymentEnvironment.Target target,
-                                                 StudioDeploymentEnvironment.Bindings bindings) {
+                                                 StudioDeploymentEnvironment.Bindings bindings,
+                                                 StudioDeploymentEnvironment.SecretStore secretStore) {
+    /** A request without a secret store, as editors sent before HLD-E3. */
+    public StudioDeploymentEnvironmentRequest(long expectedRevision, StudioDeploymentEnvironment.Target target,
+                                              StudioDeploymentEnvironment.Bindings bindings) {
+        this(expectedRevision, target, bindings, null);
+    }
 }

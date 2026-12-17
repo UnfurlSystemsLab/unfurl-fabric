@@ -157,21 +157,30 @@ public final class StudioTenantHandler {
             if (secretRoute.length >= 3 && "deployment-environments".equals(secretRoute[0]) && "secrets".equals(secretRoute[2])) {
                 exchange.getResponseHeaders().set("Cache-Control", "no-store");
                 String environment = secretRoute[1];
+                // A variable name is the last path segment; a secret:// reference contains '/', so it travels in the PUT
+                // body or the DELETE query instead (LLD-fabric-studio-api, Deployment secret provisioning; HLD-E3 §10.1).
                 if (secretRoute.length == 3 && "GET".equals(exchange.getRequestMethod())) {
                     write(exchange, 200, service.deploymentSecretStatus(route.tenantId(), environment));
-                } else if (secretRoute.length == 4 && "PUT".equals(exchange.getRequestMethod())) {
+                } else if ((secretRoute.length == 4 || secretRoute.length == 3) && "PUT".equals(exchange.getRequestMethod())) {
                     byte[] bytes = exchange.getRequestBody().readNBytes(65537);
                     if (bytes.length > 65536) throw new IllegalArgumentException("SECRET_INPUT_INVALID: request is too large");
                     try {
                         var body = mapper.readTree(bytes);
                         if (body == null || !body.isObject() || !body.path("value").isTextual() || !body.path("expectedRevision").isTextual())
                             throw new IllegalArgumentException("SECRET_INPUT_INVALID: value and expectedRevision are required");
+                        if (secretRoute.length == 3 && !body.path("reference").isTextual())
+                            throw new IllegalArgumentException("SECRET_INPUT_INVALID: a reference is required");
+                        String key = secretRoute.length == 4 ? secretRoute[3] : body.path("reference").asText();
                         char[] value = body.path("value").asText().toCharArray();
-                        try { write(exchange, 200, service.saveDeploymentSecret(route.tenantId(), environment, secretRoute[3], body.path("expectedRevision").asText(), value)); }
+                        try { write(exchange, 200, service.saveDeploymentSecret(route.tenantId(), environment, key, body.path("expectedRevision").asText(), value)); }
                         finally { java.util.Arrays.fill(value, '\0'); }
                     } finally { java.util.Arrays.fill(bytes, (byte) 0); }
                 } else if (secretRoute.length == 4 && "DELETE".equals(exchange.getRequestMethod())) {
                     write(exchange, 200, service.removeDeploymentSecret(route.tenantId(), environment, secretRoute[3], queryParam(exchange, "expectedRevision")));
+                } else if (secretRoute.length == 3 && "DELETE".equals(exchange.getRequestMethod())) {
+                    String reference = queryParam(exchange, "reference");
+                    if (reference.isEmpty()) throw new IllegalArgumentException("SECRET_INPUT_INVALID: a reference is required");
+                    write(exchange, 200, service.removeDeploymentSecret(route.tenantId(), environment, reference, queryParam(exchange, "expectedRevision")));
                 } else { write(exchange, 405, Map.of("error", "secret setup supports GET metadata, PUT value and DELETE value")); }
                 return;
             }

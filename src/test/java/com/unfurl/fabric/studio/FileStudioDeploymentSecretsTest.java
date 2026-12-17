@@ -75,4 +75,23 @@ class FileStudioDeploymentSecretsTest {
                 .hasMessageContaining("SECRET_STORAGE_UNAVAILABLE");
         assertThat(master).doesNotExist();
     }
+
+    /** HLD-E3 §5: a value may be keyed by a reference of the scope's tenant, read back only through resolveEntry. */
+    @Test void keysValuesByReferenceOfTheTenant(@TempDir Path directory) throws Exception {
+        var store = new FileStudioDeploymentSecrets(new StudioStateStore(directory.resolve("state.json")));
+        var saved = store.put("tenant-a", "local", "secret://tenant-a/providers/gemini", "", "synthetic-key".toCharArray());
+        assertThat(saved.configuredNames()).containsExactly("secret://tenant-a/providers/gemini");
+        try (var value = store.resolveEntry("tenant-a", "local", "secret://tenant-a/providers/gemini").orElseThrow()) {
+            assertThat(value.reveal()).isEqualTo("synthetic-key".toCharArray());
+        }
+        assertThat(store.resolveEntry("tenant-a", "other", "secret://tenant-a/providers/gemini")).isEmpty();
+        for (String refused : List.of("secret://tenant-b/providers/gemini", "secret://tenant-a/../x", "secret://tenant-a/a//b",
+                "lower-case-name")) {
+            assertThatThrownBy(() -> store.put("tenant-a", "local", refused, saved.revision(), "v".toCharArray()))
+                    .hasMessageStartingWith("SECRET_INPUT_INVALID").hasMessageNotContaining(refused);
+            assertThatThrownBy(() -> store.resolveEntry("tenant-a", "local", refused)).hasMessageStartingWith("SECRET_INPUT_INVALID");
+        }
+        var removed = store.remove("tenant-a", "local", "secret://tenant-a/providers/gemini", saved.revision());
+        assertThat(removed.configuredNames()).isEmpty();
+    }
 }

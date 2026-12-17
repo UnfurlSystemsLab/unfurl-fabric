@@ -138,6 +138,39 @@ class StudioServerTest {
             assertThat(deleted.body()).contains("\"configuredNames\":[]");
         }
     }
+    /**
+     * HLD-E3 §10.1 over HTTP: an environment saves its secret store, and a value keyed by a secret:// reference is set in
+     * the PUT body and removed by the DELETE query, write-only like a named value.
+     */
+    @Test void provisionsReferenceKeyedSecretsAndSavesTheSecretStore(@TempDir Path dir) throws Exception {
+        var service = new StudioCatalogService(new StudioStateStore(dir.resolve("state.json")), null);
+        try (StudioServer server = started(service)) {
+            String environment = "/studio/tenants/tenant-a/deployment-environments/local";
+            var created = put(server, environment, "{\"expectedRevision\":0,\"target\":{\"kind\":\"local-compose\",\"environment\":\"dev\"},"
+                    + "\"bindings\":{},\"secretStore\":{\"kind\":\"unfurl-managed\",\"mode\":\"files\",\"componentSecrets\":"
+                    + "{\"com.unfurl:unfurl-foundry\":[\"secret://tenant-a/providers/gemini\"]}}}");
+            assertThat(created.statusCode()).as(created.body()).isEqualTo(200);
+            assertThat(created.body()).contains("\"secretStore\"").contains("secret://tenant-a/providers/gemini");
+            String secrets = environment + "/secrets";
+            var saved = put(server, secrets, "{\"reference\":\"secret://tenant-a/providers/gemini\",\"expectedRevision\":\"\","
+                    + "\"value\":\"test-only-provider-key\"}");
+            assertThat(saved.statusCode()).as(saved.body()).isEqualTo(200);
+            assertThat(saved.body()).contains("secret://tenant-a/providers/gemini").doesNotContain("test-only-provider-key");
+            assertThat(put(server, secrets, "{\"reference\":\"secret://tenant-b/providers/gemini\",\"expectedRevision\":\"\","
+                    + "\"value\":\"x\"}").statusCode()).isEqualTo(400);
+            assertThat(put(server, secrets, "{\"expectedRevision\":\"\",\"value\":\"x\"}").statusCode()).isEqualTo(400);
+            String revision = StudioJson.mapper().readTree(saved.body()).path("revision").asText();
+            var deleted = HttpClient.newHttpClient().send(HttpRequest.newBuilder(uri(server, secrets + "?reference="
+                    + java.net.URLEncoder.encode("secret://tenant-a/providers/gemini", java.nio.charset.StandardCharsets.UTF_8)
+                    + "&expectedRevision=" + revision)).DELETE().build(), HttpResponse.BodyHandlers.ofString());
+            assertThat(deleted.statusCode()).as(deleted.body()).isEqualTo(200);
+            assertThat(deleted.body()).contains("\"configuredNames\":[]");
+            var refused = put(server, environment, "{\"expectedRevision\":1,\"target\":{\"kind\":\"local-compose\",\"environment\":\"dev\"},"
+                    + "\"bindings\":{},\"secretStore\":{\"kind\":\"aws-secrets-manager\",\"mode\":\"files\"}}");
+            assertThat(refused.statusCode()).isEqualTo(400);
+            assertThat(refused.body()).contains("secretStore.kind").contains("SECRET_STORE_UNSUPPORTED");
+        }
+    }
     /** Storage failures must complete a JSON error response rather than silently dropping a signed-compile client connection. */
     @Test void returnsJsonWhenStorageFails(@TempDir Path dir) throws Exception {
         StudioStateStore store = new StudioStateStore(dir.resolve("state.json"));

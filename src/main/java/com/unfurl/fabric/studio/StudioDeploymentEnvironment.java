@@ -31,36 +31,55 @@ import java.util.TreeMap;
  * @param revision      starts at 1 and grows by one with each save; for concurrent editing only, since an environment
  *                      deleted and created again starts at 1 again.
  * @param updatedAt     when it was last saved.
- * @param contentSha256 the SHA-256 of the canonical JSON of {@code {target, bindings}}: what an emit reads from the
- *                      environment. Always computed here, never taken from the caller or a stored file.
+ * @param contentSha256 the SHA-256 of the canonical JSON of {@code {target, bindings, secretStore}}: what an emit reads
+ *                      from the environment. Always computed here, never taken from the caller or a stored file; an
+ *                      environment without a secret store hashes as it did before HLD-E3.
  * @param target        where it runs.
  * @param bindings      the runtime-binding inputs.
+ * @param secretStore   where its secret values live and how workloads receive them (HLD-E3), or null when the
+ *                      environment names none (it then lists no component secrets).
  */
 public record StudioDeploymentEnvironment(String name, long revision, Instant updatedAt, String contentSha256, Target target,
-                                          Bindings bindings) {
+                                          Bindings bindings, SecretStore secretStore) {
     /** Canonical JSON: sorted object keys and map entries, absent values left out, so equal content hashes equally. */
     private static final ObjectMapper CANONICAL = StudioJson.mapper()
             .configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true)
             .configure(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY, true);
 
-    /** Canonical constructor: never-null parts, and the content hash computed from them, whatever was passed. */
+    /** Canonical constructor: never-null target and bindings, and the content hash computed from them, whatever was passed. */
     public StudioDeploymentEnvironment {
         target = target == null ? Target.EMPTY : target;
         bindings = bindings == null ? Bindings.EMPTY : bindings;
-        contentSha256 = contentHash(target, bindings);
+        contentSha256 = contentHash(target, bindings, secretStore);
+    }
+
+    /** An environment as stored before HLD-E3, with no secret store; its content hash is computed. */
+    public StudioDeploymentEnvironment(String name, long revision, Instant updatedAt, String contentSha256, Target target,
+                                       Bindings bindings) {
+        this(name, revision, updatedAt, contentSha256, target, bindings, null);
     }
 
     /** An environment as saved, its content hash computed. */
     public StudioDeploymentEnvironment(String name, long revision, Instant updatedAt, Target target, Bindings bindings) {
-        this(name, revision, updatedAt, null, target, bindings);
+        this(name, revision, updatedAt, null, target, bindings, null);
     }
 
-    /** The SHA-256, as lower-case hex, of the canonical JSON of {@code {target, bindings}}. */
-    static String contentHash(Target target, Bindings bindings) {
+    /** An environment as saved with its secret store, its content hash computed. */
+    public StudioDeploymentEnvironment(String name, long revision, Instant updatedAt, Target target, Bindings bindings,
+                                       SecretStore secretStore) {
+        this(name, revision, updatedAt, null, target, bindings, secretStore);
+    }
+
+    /**
+     * The SHA-256, as lower-case hex, of the canonical JSON of {@code {target, bindings, secretStore}}; an absent secret
+     * store is left out, so an environment saved before HLD-E3 keeps its hash.
+     */
+    static String contentHash(Target target, Bindings bindings, SecretStore secretStore) {
         try {
             Map<String, Object> content = new TreeMap<>();
             content.put("bindings", bindings);
             content.put("target", target);
+            if (secretStore != null) content.put("secretStore", secretStore);
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(CANONICAL.writeValueAsBytes(content)));
         } catch (JsonProcessingException | NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("unable to hash a deployment environment: " + impossible.getMessage(), impossible);
@@ -236,6 +255,57 @@ public record StudioDeploymentEnvironment(String name, long revision, Instant up
         public Documentation {
             visibilityDefault = blankToNull(visibilityDefault);
             visibility = visibility == null || visibility.isBlank() ? null : visibility;
+        }
+    }
+
+    /**
+     * Where the environment's secret values live and how its workloads receive them (unfurl-deploy-emitter HLD-E3 §4;
+     * LLD-fabric-studio-api, <i>Secret stores</i>). References and non-secret settings only, never a value.
+     *
+     * <p>Pattern: immutable <b>Value Object</b>. Save-time rules are {@link StudioDeploymentEnvironments}'s; this record
+     * only normalizes, so equal content hashes equally (sorted maps, each reference list sorted and without blanks).
+     *
+     * @param kind                   the store kind, for example {@code unfurl-managed}.
+     * @param mode                   the access mode: {@code files}, {@code environment-variables} or {@code resolved}.
+     * @param settings               the store's non-secret settings (region, vault URI, namespace, prefix...).
+     * @param bootstrapCredentialRef the deployment secret that authenticates to the store, or null.
+     * @param componentSecrets       references each component reads that neither its backend nor its runtime binding
+     *                               names, by component id (HLD-E3 §5, source 3).
+     */
+    public record SecretStore(String kind, String mode, Map<String, String> settings, String bootstrapCredentialRef,
+                              Map<String, List<String>> componentSecrets) {
+        /** The store Studio keeps encrypted per tenant and environment ({@code local-compose} only, HLD-E3 principle 8). */
+        public static final String UNFURL_MANAGED = "unfurl-managed";
+        /** The access mode that delivers values as files. */
+        public static final String FILES = com.unfurl.deploy.spi.ComponentSecretFiles.FILES_MODE;
+
+        /** Canonical constructor: trimmed text, sorted settings, and each component's references sorted. */
+        public SecretStore {
+            kind = blankToNull(kind);
+            mode = blankToNull(mode);
+            settings = settings == null ? Map.of() : java.util.Collections.unmodifiableMap(new TreeMap<>(settings));
+            bootstrapCredentialRef = blankToNull(bootstrapCredentialRef);
+            TreeMap<String, List<String>> lists = new TreeMap<>();
+            if (componentSecrets != null) componentSecrets.forEach((component, references) ->
+                    lists.put(component, references == null ? List.of() : references.stream()
+                            .map(reference -> reference == null ? "" : reference.trim()).sorted().toList()));
+            componentSecrets = java.util.Collections.unmodifiableMap(lists);
+        }
+
+        /**
+         * Adapter: the store as the emitter's reserved target options (HLD-E3 §5), the mode and the component lists as
+         * canonical JSON, so the emitter turns each listed reference into a FILE request.
+         */
+        public Map<String, String> targetOptions() {
+            Map<String, String> options = new TreeMap<>();
+            if (mode != null) options.put(com.unfurl.deploy.spi.ComponentSecretFiles.MODE_OPTION, mode);
+            try {
+                options.put(com.unfurl.deploy.spi.ComponentSecretFiles.COMPONENT_SECRETS_OPTION,
+                        CANONICAL.writeValueAsString(componentSecrets));
+            } catch (JsonProcessingException impossible) {
+                throw new IllegalStateException("unable to write component secrets: " + impossible.getMessage(), impossible);
+            }
+            return options;
         }
     }
 

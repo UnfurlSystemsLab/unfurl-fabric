@@ -161,7 +161,8 @@ class StudioDeploymentEnvironmentsTest {
                                     .contains("target.options." + option));
         }
         assertThat(StudioDeploymentEnvironments.RESERVED_OPTIONS).containsExactlyInAnyOrder("fabricContractPath",
-                "substrateProfilePath", "runtimeBindingPath", "dcpRuntimeBundlePath", "componentArtifactsPath", "trustKeysPath", "deploymentInstance", "deploymentRevision");
+                "substrateProfilePath", "runtimeBindingPath", "dcpRuntimeBundlePath", "componentArtifactsPath", "trustKeysPath", "deploymentInstance", "deploymentRevision",
+                "secretStore.mode", "secretStore.componentSecrets");
     }
 
     /** The bindings are handed to the binding reader with the tool's argument names. */
@@ -186,6 +187,77 @@ class StudioDeploymentEnvironmentsTest {
         assertThat(inputs.timeoutMs()).isEqualTo(45000);
         assertThat(inputs.serviceBaseUrls()).containsEntry(java.net.URI.create("urn:unfurl:test:flow"), "http://flow:8080");
         assertThat(inputs.identity().absent()).as("no identity unless given").isTrue();
+    }
+
+    /**
+     * HLD-E3 §10.1: Studio's store with mode files on local-compose is saved, hashed and passed to the emitter as its two
+     * reserved options; an environment without a store keeps the hash it had before HLD-E3.
+     */
+    @Test
+    void savesAnUnfurlManagedFilesStoreAndHashesIt() {
+        var store = new StudioDeploymentEnvironment.SecretStore("unfurl-managed", "files", Map.of(), null,
+                Map.of("com.unfurl:unfurl-foundry", List.of("secret://tenant-a/providers/openai", "secret://tenant-a/providers/gemini")));
+        StudioDeploymentEnvironment saved = environments.save("tenant-a", "local",
+                new StudioDeploymentEnvironmentRequest(0, target("local-compose"), bindings(Map.of()), store));
+
+        assertThat(saved.secretStore()).isEqualTo(store);
+        assertThat(saved.secretStore().componentSecrets().get("com.unfurl:unfurl-foundry"))
+                .containsExactly("secret://tenant-a/providers/gemini", "secret://tenant-a/providers/openai");
+        assertThat(saved.contentSha256()).isNotEqualTo(new StudioDeploymentEnvironment("local", 1, NOW, target("local-compose"),
+                bindings(Map.of())).contentSha256());
+        assertThat(new StudioDeploymentEnvironment("local", 1, NOW, target("local-compose"), bindings(Map.of()), null).contentSha256())
+                .isEqualTo(new StudioDeploymentEnvironment("local", 1, NOW, target("local-compose"), bindings(Map.of())).contentSha256());
+        assertThat(store.targetOptions()).containsExactly(
+                Map.entry("secretStore.componentSecrets",
+                        "{\"com.unfurl:unfurl-foundry\":[\"secret://tenant-a/providers/gemini\",\"secret://tenant-a/providers/openai\"]}"),
+                Map.entry("secretStore.mode", "files"));
+    }
+
+    /** Designed but unbuilt kinds and modes, settings and bootstrap credentials are refused with their field, never ignored. */
+    @Test
+    void refusesWhatThisSliceCannotDeliver() {
+        var store = new StudioDeploymentEnvironment.SecretStore("hashicorp-vault", "resolved", Map.of("address", "https://vault"),
+                "secret://tenant-a/vault/approle", Map.of());
+        assertThatThrownBy(() -> environments.save("tenant-a", "local",
+                new StudioDeploymentEnvironmentRequest(0, target("local-compose"), bindings(Map.of()), store)))
+                .isInstanceOfSatisfying(StudioDeploymentEnvironments.Invalid.class, invalid -> assertThat(invalid.problems())
+                        .extracting(StudioDeploymentEnvironments.Problem::path)
+                        .containsExactly("secretStore.kind", "secretStore.mode", "secretStore.settings", "secretStore.bootstrapCredentialRef"))
+                .hasMessageContaining("SECRET_STORE_UNSUPPORTED");
+        var onKubernetes = new StudioDeploymentEnvironment.SecretStore("unfurl-managed", "files", Map.of(), null, Map.of());
+        assertThatThrownBy(() -> environments.save("tenant-a", "cluster",
+                new StudioDeploymentEnvironmentRequest(0, target("k8s"), bindings(Map.of()), onKubernetes)))
+                .hasMessageContaining("secretStore.kind").hasMessageContaining("principle 8");
+        assertThat(environments.find("tenant-a", "local")).isEmpty();
+    }
+
+    /** Component lists hold this tenant's valid references, without duplicates or a shared handoff variable. */
+    @Test
+    void refusesForeignMalformedDuplicateAndCollidingReferences() {
+        var store = new StudioDeploymentEnvironment.SecretStore("unfurl-managed", "files", Map.of(), null, Map.of(
+                "com.unfurl:unfurl-foundry", List.of("secret://tenant-b/providers/openai", "plain-value",
+                        "secret://tenant-a/api-key", "secret://tenant-a/api_key", "secret://tenant-a/dup", "secret://tenant-a/dup")));
+        assertThatThrownBy(() -> environments.save("tenant-a", "local",
+                new StudioDeploymentEnvironmentRequest(0, target("local-compose"), bindings(Map.of()), store)))
+                .isInstanceOfSatisfying(StudioDeploymentEnvironments.Invalid.class, invalid -> {
+                    assertThat(invalid.problems()).extracting(StudioDeploymentEnvironments.Problem::message)
+                            .anySatisfy(message -> assertThat(message).contains("secret://tenant-a/<path>"))
+                            .anySatisfy(message -> assertThat(message).startsWith("SECRET_REFERENCE_INVALID"))
+                            .anySatisfy(message -> assertThat(message).contains("twice"))
+                            .anySatisfy(message -> assertThat(message).startsWith("SECRET_NAME_COLLISION"));
+                    assertThat(invalid.getMessage()).doesNotContain("plain-value");
+                });
+    }
+
+    /** The emitter's secret store options are the preview's to set, never an environment's own target options. */
+    @Test
+    void reservesTheSecretStoreOptions() {
+        var target = new StudioDeploymentEnvironment.Target("local-compose", "local", null, null,
+                Map.of("secretStore.mode", "files", "secretStore.componentSecrets", "{}"), List.of());
+        assertThatThrownBy(() -> environments.save("tenant-a", "local", request(0, target)))
+                .isInstanceOfSatisfying(StudioDeploymentEnvironments.Invalid.class, invalid -> assertThat(invalid.problems())
+                        .extracting(StudioDeploymentEnvironments.Problem::path)
+                        .contains("target.options.secretStore.mode", "target.options.secretStore.componentSecrets"));
     }
 
     private static StudioDeploymentEnvironmentRequest request(long expectedRevision, StudioDeploymentEnvironment.Target target) {
