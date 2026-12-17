@@ -72,6 +72,21 @@ fails the load instead of changing the answer. No service reads a contract's con
 A component that cannot take the identity path while identity is in the contract refuses to start; it
 never runs a weaker mode instead. Every example and test that exercises identity covers both columns.
 
+**Which components can take the identity path (added 2026-12-17).** A claim states it in its
+`integration_ports.authentication` port (DCP HLD-C2 A.9), and Fabric checks it at matching, so a composition that
+could only fail at startup is refused before it is signed:
+
+| The claim's authentication port | With `identity-context` in the composition | Without it |
+|---|---|---|
+| `accepted_modes` contains `JWT` or `OIDC`, and the claim depends on `identity-context` (any owner marker) | Valid. The component is a protected service with an audience (§5) and verifies tokens itself. | Valid; it runs unauthenticated on the trusted network and warns at startup. |
+| `accepted_modes` contains `JWT` or `OIDC`, but the claim does not depend on `identity-context` | Invalid, `IDENTITY_UNSUPPORTED`: it would get no audience, so it could not verify tokens. The fix is in the component's claim. | Valid. |
+| `accepted_modes` contains neither (for example `[]`, for a vendor service that cannot verify tokens) | Invalid, `IDENTITY_UNSUPPORTED`, naming the component. The fix is to remove it, or to front it with an authenticating gateway component once one exists (unfurl-adapters-observability HLD). | Valid; it runs on the trusted, private network. |
+| No authentication port | Not checked: such a component exposes no caller-facing surface of its own (a hosted in-process component, a JDBC database). | Not checked. |
+
+Identity is in the composition when a selected component offers `identity-context`. The check is a matching gate
+(HLD-unfurl-fabric, Core Flow step 3), so compile, the CLI matcher, Studio and assembly storage all refuse such a
+candidate with the same reason.
+
 ## 3. Unmet needs fail with the cause and the fix
 
 Fabric selects components only for the capabilities the needs require. For each required capability

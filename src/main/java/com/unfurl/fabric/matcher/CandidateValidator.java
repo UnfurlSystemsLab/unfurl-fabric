@@ -1,6 +1,9 @@
 package com.unfurl.fabric.matcher;
 
+import com.unfurl.dcp.claim.AuthenticationMode;
+import com.unfurl.dcp.claim.AuthenticationPort;
 import com.unfurl.dcp.claim.ChildClaim;
+import com.unfurl.dcp.claim.Dependencies;
 import com.unfurl.dcp.claim.Offer;
 import com.unfurl.dcp.claim.Refusal;
 import com.unfurl.fabric.catalog.CatalogEntry;
@@ -21,7 +24,8 @@ import java.util.Set;
 
 /**
  * Validates a proposed set of catalog entries against a {@link Need}. Required capabilities,
- * required dependencies, refusal alignment, binding compatibility and one component per identity are <i>gates</i>;
+ * required dependencies, refusal alignment, binding compatibility, one component per identity and identity coverage
+ * are <i>gates</i>;
  * a candidate either passes all of them or it fails validation entirely.
  *
  * <p>Refusal alignment semantics (per architectural feedback): a refusal becomes
@@ -34,6 +38,9 @@ import java.util.Set;
  * gate and appends conflicts; the result aggregates the gate booleans + conflicts.
  */
 public final class CandidateValidator {
+
+    /** The capability whose presence puts identity in a composition (HLD-needs-driven-identity §2a). */
+    public static final String IDENTITY_CAPABILITY = "identity-context";
 
     /**
      * Run all gates over the proposed entries.
@@ -58,8 +65,66 @@ public final class CandidateValidator {
         boolean refusals = checkRefusalAlignment(entries, need, conflicts);
         boolean bindings = checkBindingCompatibility(entries, need, conflicts);
         boolean identities = checkUniqueIdentities(entries, conflicts);
+        boolean identityCovered = checkIdentityCoverage(entries, conflicts);
 
-        return new CandidateValidity(requiredCaps, versions, deps, refusals, bindings, identities, conflicts);
+        return new CandidateValidity(requiredCaps, versions, deps, refusals, bindings, identities, identityCovered,
+                conflicts);
+    }
+
+    /**
+     * Gate (Specification): with identity in the composition, every selected component that declares an authentication
+     * port can take the identity path (HLD-needs-driven-identity §2a, root CLAUDE.md rule 6). Identity is in the
+     * composition when a selected component offers {@value #IDENTITY_CAPABILITY}. A component passes when its port
+     * accepts {@code JWT} or {@code OIDC} and its claim depends on {@value #IDENTITY_CAPABILITY} (a need or an optional
+     * dependency, any owner marker), which makes it a protected service with an audience. A port accepting neither, or a
+     * token-verifying component without that dependency, is an {@link Conflict.IdentityUnsupportedConflict}. A component
+     * without an authentication port exposes no caller-facing surface of its own and is not checked. Without identity in
+     * the composition the gate passes: every component runs on the trusted network.
+     *
+     * @param entries   the entries.
+     * @param conflicts sink for one {@link Conflict.IdentityUnsupportedConflict} per component that fails, in entry order.
+     * @return true iff identity is absent or every checked component can take the identity path.
+     */
+    static boolean checkIdentityCoverage(List<CatalogEntry> entries, List<Conflict> conflicts) {
+        boolean identityPresent = entries.stream()
+                .flatMap(e -> e.claimDescriptor().claim().offers().stream())
+                .anyMatch(offer -> IDENTITY_CAPABILITY.equals(offer.capability()));
+        if (!identityPresent) {
+            return true;
+        }
+        boolean covered = true;
+        for (CatalogEntry e : entries) {
+            var ports = e.claimDescriptor().claim().integrationPorts();
+            AuthenticationPort port = ports == null ? null : ports.authentication();
+            if (port == null) {
+                continue;
+            }
+            List<AuthenticationMode> modes = port.acceptedModes() == null ? List.of() : port.acceptedModes();
+            boolean verifiesTokens = modes.contains(AuthenticationMode.JWT) || modes.contains(AuthenticationMode.OIDC);
+            String problem = null;
+            if (!verifiesTokens) {
+                problem = "its authentication port accepts " + modes + ", neither JWT nor OIDC, so it cannot verify"
+                        + " tokens; remove it from the composition, or front it with an authenticating gateway component";
+            } else if (!dependsOnIdentity(e)) {
+                problem = "it accepts " + modes + " but its claim does not depend on " + IDENTITY_CAPABILITY
+                        + ", so it would get no token audience; its claim must declare that dependency";
+            }
+            if (problem != null) {
+                conflicts.add(new Conflict.IdentityUnsupportedConflict(e.artifact().coordinates(), problem));
+                covered = false;
+            }
+        }
+        return covered;
+    }
+
+    /** Whether a component's claim names {@value #IDENTITY_CAPABILITY} among its needs or optional dependencies. */
+    private static boolean dependsOnIdentity(CatalogEntry entry) {
+        Dependencies dependencies = entry.claimDescriptor().claim().dependencies();
+        if (dependencies == null) {
+            return false;
+        }
+        return java.util.stream.Stream.concat(dependencies.needs().stream(), dependencies.optional().stream())
+                .anyMatch(dep -> IDENTITY_CAPABILITY.equals(Dependencies.capabilityOf(dep)));
     }
 
     /**

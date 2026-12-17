@@ -27,7 +27,7 @@ import java.util.Set;
  */
 public final class IdentityBindingRule {
     /** Capability of the identity provider component's offer (the Keycloak adapter). */
-    public static final String CAPABILITY = "identity-context";
+    public static final String CAPABILITY = com.unfurl.fabric.matcher.CandidateValidator.IDENTITY_CAPABILITY;
     /** Claim names the binding must map. */
     private static final List<String> CLAIMS = List.of("tenant", "roles", "permissions");
     /** Configuration references the binding must carry. */

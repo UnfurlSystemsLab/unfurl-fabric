@@ -77,6 +77,15 @@ apply. Provisioning never starts workloads; runtime apply remains the deploy-emi
    (one artifact selected under several catalog aliases is one component, not two)
    naming the identity and both components. It is a conflict, never an ambiguity resolved by selection, because both
    are the same provider. Studio refuses the second such component when it is added (LLD-fabric-studio-api).
+   Identity coverage: when a selected component offers `identity-context`, every selected component whose claim
+   declares an authentication port must be able to verify tokens (`JWT` or `OIDC`) and depend on `identity-context`;
+   otherwise the candidate is invalid with `IDENTITY_UNSUPPORTED` (HLD-needs-driven-identity §2a). A component
+   without an authentication port is not checked.
+   A dependency's `deployment_shape` qualifier (DCP HLD-C2 A.5.1) never changes matching: it is allowed only on an
+   externally owned dependency and narrows the shapes in which the customer binding applies. Gap: Fabric does not yet
+   require any customer-owned dependency's runtime binding at deployment, shaped or not; that requirement, filtered by
+   each component's resolved shape in the binding plan, is a separate change (it also covers Foundry's profile-bound
+   needs, Foundry HLD-runtime-configuration-from-composition).
 4. Selection either chooses the single valid candidate, applies explicit `--select`, or requires `--auto-select-best` when candidates are ambiguous.
 5. Deployment resolution selects supported runtime shapes and records rejected shapes. Product runtimes such as Flow and Foundry must resolve from their catalog `component_shape_profile`; substrate libraries and adapters may resolve in-process when they are bundled inside those product runtimes.
    [proposed] A component whose catalog block declares `hosted_activation` is admitted at runtime by a selected service
