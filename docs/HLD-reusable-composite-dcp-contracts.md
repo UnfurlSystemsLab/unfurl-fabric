@@ -6,7 +6,14 @@
 
 ## Problem and ownership
 
-A composite DCP is a **reusable component**, not just a customer deployment template. It has a stable identity, declared offers/needs/refusals, child compatibility constraints, release provenance, and conformance tests. It may be realized through several deployment shapes, subject to its capability and resource guarantees.
+A composite DCP is a **reusable component**, not just a customer deployment template. It has:
+- a stable identity;
+- declared members (`child_claims`) and the capabilities it publishes from them (`exposes`);
+- refusals;
+- release provenance;
+- conformance tests.
+
+Its needs are its members' needs that nothing inside it satisfies (DCP HLD-C2 A.15; ADR-003 D1). Its members may be realized through several deployment shapes, subject to its capability and resource guarantees. The composite itself has no shape: shapes belong to the components that run.
 
 Fabric is the design-time **admission, composition, deployment resolution, compilation, signing, and verification** authority. It need not own the source of every reusable composite. Component authors own individual claims; a composite publisher owns the composite source definition and its release lifecycle. Fabric catalogs/adopts approved releases.
 
@@ -38,12 +45,16 @@ This mapping selects existing constructs and identifies design/implementation ga
 | Publisher | Claim `identity.publisher`, `identity.publisher_uri` | Source publisher identity; admission and verified signatures determine trust. These strings grant no authority. |
 | Claim revision | Claim `identity.version`, `metadata.claim_version` | Same exact SemVer value. Versions the complete claim, including offers and dependencies; separate from the package release. |
 | Protocol revision | Claim `metadata.dcp_version` | DCP version only; never a Flow, Foundry, assembly, or capability version. |
-| Public capability compatibility | Claim `offers[].capability`, `offers[].version` | Version each public offer independently. Breaking observable behavior requires the corresponding offer's major-version change and a claim revision; compatible implementation changes need not change offer versions. |
+| Public capability compatibility | Claim `offers[].capability`, `offers[].version` | Version each public offer independently. Breaking observable behavior requires the corresponding offer's major-version change and a claim revision; compatible implementation changes need not change offer versions. A grouping release's published claim has no `offers` (ADR-003 D1). Its `exposes` names the published capabilities, and each one's version is the providing member's `offers[].version`. |
 | Consumer compatibility | Fabric `Need.requiredCapabilities` / `optionalCapabilities`, containing `CapabilityRequirement.capabilityVersion` and `requiredOfferDetails` | Resolve offer name, SemVer range, and interface-detail constraints. Design-time input, not an additional DCP claim field. |
 | Frozen composition identity/version | `CompositionContract.contractId` / `contractVersion` (`contract_id`, `contract_version`) | Identifies a governed edge or aggregate contract, not the public capability version. Leaf `parties.*.claim_version` pins claims; `binding.provider_capability_version` pins the resolved offer. |
 | Recursive compiled closure | Root `metadata.extensions.contains`, `CompiledContract.childContracts` | Reuse aggregate/leaf DCP contracts. The compiler emits child references as maps containing `contractId`; preserve that extension convention. Claim containment for inspection is not the compiled contract closure. |
 
-Current `ContractCompiler` generates contract IDs using selected inputs and the compile timestamp, emits contract version `0.1.0`, and synthesizes the aggregate provider URI from the candidate ID. Neither generated ID is currently the stable reusable publisher identity. A future compiler change must explicitly bind the published composite claim to the compiled realization and validate the parties; simply renaming the aggregate URI is insufficient.
+Current `ContractCompiler` generates contract IDs using selected inputs and the compile timestamp, emits contract version `0.1.0`, and synthesizes the aggregate provider URI from the candidate ID. Neither generated ID is currently the stable reusable publisher identity. **Decided 2026-12-17 (ADR-003 D1):** the published composite claim is never bound into the contracts as a party.
+- It is a grouping aggregate (DCP HLD-C2 A.15), which deploys nothing.
+- The signed release index ties it to the realization.
+- Publication checks its `child_claims` and `exposes` against the selections (`LLD-composite-artifact-storage.md`, *Grouping releases*).
+- The generated aggregate provider URI stays a compile record of the closure root. It is never relabeled as the published claim.
 
 ### Release and deployment realization
 
@@ -88,6 +99,7 @@ A selected optional feature changes the pinned realization. It may retain the lo
 | Breaking `agent.run` input/output or guarantee | Offer major-version change plus published claim revision. Consumers accept a compatible range explicitly; compile new contracts and review bindings. |
 | Another endpoint/environment | New or reviewed runtime binding, same logical URI and offer version. Recompile when transport or other frozen semantics change. |
 | Select a no-tools profile | New pinned realization/profile provenance after constraint validation and runtime enforcement. Do not advertise the guarantee before missing support is implemented and verified. |
+| A consumer takes a new release of an assembly it extracted | Upgrade the group in the consuming draft in one step. Local changes that still fit are kept, and the rest are listed (`LLD-fabric-studio-api.md`). Then recompile and review the bindings. |
 
 Before production definitions using unsupported dependency/profile semantics, reconcile HLD-C2 fields with Java `Dependencies` and validators in the DCP LLD/build spec. Specify forbidden scope and enforcement contracts before implementation. Fabric owns profile application, candidate gates, published-composite-to-contract mapping, and export integration. Publishers own immutable releases; Flow/Foundry and customer adapters enforce their runtime ports. The signed storage-index format is specified in `LLD-composite-artifact-storage.md`; remote promotion policy remains a host/publisher decision.
 
@@ -149,9 +161,30 @@ Definitions and profiles are existing formats, not a new DCP wire format. `assem
 ## Decision gates
 
 - Storage/layout is selected: publisher-owned workspaces reuse Fabric catalog/needs formats; signed immutable release and deployment indexes live in configured repositories, as specified in the storage LLD.
-- Resolve remaining dependency/profile enforcement and richer environment-model gaps before using those unsupported semantics. Published identity is currently associated through the signed release index; runtime aggregate identity is preserved.
+- Resolve remaining dependency/profile enforcement and richer environment-model gaps before using those unsupported semantics. Published identity is associated through the signed release index. The published claim is a grouping aggregate that is never a contract party (ADR-003 D1). Runtime aggregate identity is preserved.
 - Source publishers, compiler signers, and deployment owners provide explicit keys pinned by host policy. Remote registry publication/promotion and production workload conformance remain deployment-owner decisions.
 - Concrete product definitions must use real admitted claims and actual conformance tests. The storage lifecycle is tested for all three families; it does not itself certify a deployed Flow/Foundry/Kotak workload.
 
-## Studio release forks
+## Studio release forks and extraction
 Studio creates a fresh editable assembly from a host-approved verified release. Preserve source definition, needs and exact artifact pins as origin provenance. Restore component membership through draft intents, never import compile records, signatures, bindings or runtime workloads. The original release is immutable. Extending Foundry with Flow produces a flow-foundry realization when republished.
+
+**Extraction (ADR-003 D1, decided 2026-12-17).** Studio also extracts a grouping release into a draft that already
+exists.
+- **One group.** The release becomes one group: its grouping claim, with the release's components under it. The draft
+  composes those components and makes their contracts itself.
+- **Membership is fixed by the release.** Inside a group, a draft can:
+  - replace a member's build or version;
+  - omit an optional member;
+  - satisfy members' needs from outside the group.
+
+  Changing membership means fork, publish, then extract or upgrade.
+- **Groups nest.** Drafts do not nest, but groups do, to any depth: a release published from a draft that held groups
+  carries them.
+- **Large systems.** Two ways keep a large system manageable:
+  - Parts that deploy together are separate drafts, published and then extracted.
+  - Parts that are deployed and operated independently are separate compositions, each bound to the other as an
+    already deployed provider.
+- **Not adopted.** Frozen inner contracts (opaque nested releases).
+
+Design: `LLD-fabric-studio-api.md`, *Published assemblies: extract into the current draft*, and
+`LLD-composite-artifact-storage.md`, *Grouping releases*.
