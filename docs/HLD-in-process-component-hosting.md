@@ -170,6 +170,15 @@ component edge's id hashes its consumer as well; a root contract's id seed is un
 
 A composition in which no selected entry depends on another's offer compiles exactly as before.
 
+**Readers first (review, 2026-12-17).** Every component that reads the signed set sees all of these contracts, not
+only its own. A reader that keeps one contract per provider offer would keep whichever consumer's contract came last:
+Flow's `InMemoryProfileContractStore` keys by provider and capability. A reader that presents an offer without a
+consumer can then register an edge compiled for another component: Flow's `DcpDeploymentHydrator`. So per-edge output
+ships only after the readers select by consumer. That is Foundry `HLD-runtime-configuration-from-composition` §9a:
+step 3, readers by consumer, merges before this step. Until then the per-edge compiler is built and reviewed, but not
+merged. DCP's in-process host already selects by consumer, and `ContractStore.findAllByProvider` gives every reader
+the same way to do it (unfurl-dcp#37).
+
 ### 4.2 Placement of a component edge
 
 For a component edge whose provider is placed on a host (§4), the consumer must run in that same host: it is the
