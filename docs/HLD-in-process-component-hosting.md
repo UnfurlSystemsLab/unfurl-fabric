@@ -127,7 +127,7 @@ and applies the same rules:
   `CATALOG_COMPANION_MISSING`, naming the coordinates. Companions uploaded after the hosted component are picked up at
   the next compile.
 
-## 4. Placement and consumer authoring (DCP decision D3)  (implemented)
+## 4. Placement and consumer authoring (DCP decision D3)  (implemented; 4.1 to 4.3 added 2026-12-17)
 
 **Placement** is part of deployment resolution (HLD-D §6.2a). After shapes are chosen, each entry with
 `hosted_activation` whose shape is in-process gets a host:
@@ -151,11 +151,50 @@ external identity. All other child contracts keep the `HostOwnerMeta` consumer. 
 `RuntimeBindingValidator` already requires a binding's consumer instance to equal the contract's consumer party,
 runtime bindings follow automatically.
 
-Proposed (2026-12-08, with DCP HLD-C2 A.15 and the HLD-C §6.1 rule 7 amendment; not implemented): the host is written
-as consumer only for a root need of the composition. A contract satisfying a component's need keeps that component as
-consumer, and placement goes into the runtime binding's `provider_instance.host` instead. A hosted component's consumer
-must then be its host or a component placed on the same host; placement that splits them across hosts without a served
-binding fails as `HOST_PLACEMENT_INVALID`, naming both.
+### 4.1 One contract per edge (decided 2026-12-17; implemented)
+
+DCP HLD-C §6.1's rule 7 amendment makes a contract's consumer the component whose need it satisfies, and one offer
+that several components need has one contract per consumer (DCP HLD-C §6.1, *one contract per edge*; HLD-C2 A.15).
+`ContractCompiler` therefore writes, for each offer of each selected entry:
+
+| Contract | When | Consumer party |
+|---|---|---|
+| **component edge** | for each other selected entry whose claim depends on the capability, through a need or an optional dependency at any owner marker (exactly the entries in `neededBy`) | that entry's packaged claim identity |
+| **root** | when the capability is one of the composition's needs (required or optional), or when no selected entry depends on it; except when that consumer is itself one of the dependents, whose component edge already serves it (a second contract for one offer and consumer would be refused by DCP) | the host when the provider is placed on one, otherwise the `HostOwnerMeta` consumer, as before |
+
+So an offer one component needs has one contract naming that component; an offer that the composition asks for and
+two components need has three. Every contract keeps the offer's binding (`consumer_need` and `provider_capability`
+are the capability), its pins and its `neededBy`, which stays the general fact "which selected components depend on
+this capability" on every contract of the offer, so the identity rule reads the same record from each (§4.3). A
+component edge's id hashes its consumer as well; a root contract's id seed is unchanged.
+
+A composition in which no selected entry depends on another's offer compiles exactly as before.
+
+### 4.2 Placement of a component edge
+
+For a component edge whose provider is placed on a host (§4), the consumer must run in that same host: it is the
+host's own entry, or an entry placed on the same host (the same internal host, or the same external identity). DCP
+hands the provider to the consumer in-process, as a port (DCP Java LLD, *Co-hosted providers*). A consumer placed
+anywhere else, or one that is a service of its own, cannot reach an in-process provider, and compile refuses with
+`HOST_PLACEMENT_INVALID: <provider> is in-process on <host> but its consumer <consumer> runs <where>`, listing every
+such edge. Reaching a hosted provider from another process is a served binding through its host, which comes with the
+host publishing its children's capabilities (HLD-C2 A.15 `exposes`; Foundry `HLD-runtime-configuration-from-composition`
+build order, step 6); until then the placement must keep them together.
+
+### 4.3 Effects inside Fabric
+
+- **Identity.** The identity provider's offer gets one contract per protected service and one for the composition's
+  need. Every identity contract carries the same `neededBy`, and `runtime-bindings` writes the same identity values to
+  each binding; `IdentityBindingRule` checks each. A host reads them with DCP's `IdentityBinding.from`, which requires
+  them to agree (HLD-needs-driven-identity §5).
+- **Disabled bindings** (`--disable`) stay keyed by provider and capability, so disabling an offer disables every
+  consumer's contract of it.
+- **Assembly storage** checks that the compiled contracts cover exactly the selected offers, at most once per offer
+  and consumer.
+- **Runtime bundle** file names already include each contract's id hash, so edge contracts get their own files.
+- **Service bindings** (not hosted) name the contract's consumer in `consumer_instance` as well: a component edge's
+  `instance_name` is the consuming component's claim slug, as for hosted bindings (§6), and a root contract's stays
+  `flowfoundry-host`, the host owner's instance.
 
 ## 5. Pins in the child contract (DCP decision D1)  (implemented)
 
@@ -181,10 +220,11 @@ For a child contract whose provider is hosted, `fabric runtime-bindings` writes 
 
 - `deployment_kind: IN_PROCESS`, with no `base_url` and no `endpoint_ref`, because an in-process provider has no
   endpoint. The development `base_url` is never written for these.
-- `consumer_instance` names the host. `instance_name` is the host's component id slug instead of `flowfoundry-host`.
-  Proposed (2026-12-08, with DCP HLD-C §6.1's rule 7 amendment and section 4 above): `consumer_instance` names the
-  contract's consumer, the logical consumer, and the host is named separately in `provider_instance.host`. For a root
-  need the two are the same component, so those bindings do not change.
+- `consumer_instance` names the contract's consumer, with its claim slug as `instance_name`: the host for a root
+  contract, the consuming component for a component edge (§4.1).
+- `provider_instance.host` names the host's claim identity (the host entry's packaged claim, or the policy's external
+  identity) for a component edge. A root contract's consumer is the host itself, so it carries no `host` and its
+  binding keeps its bytes (DCP HLD-C2 C).
 - `credentials_ref` keeps the conventional `secret://<tenant>/provider-access/<instance>`.
 - `configuration` carries only the deployment layer of the component's configuration (below), never the packaged
   defaults, which the host reads from the pinned jar itself.
@@ -357,8 +397,15 @@ checks every companion a child contract pins against the catalog's companion ind
 - **Placement:** inferred, policy-named, external, none, ambiguous, invalid; byte stability of plans without hosted
   components.
 - **Compile:** consumer party for hosted children and unchanged consumers for others; `companionArtifacts` sorted and
-  hashed; refusal for a missing or shadowing companion.
-- **Runtime bindings:** `IN_PROCESS` without endpoints; host instance name; Kotak's `accountRef` inline and
+  hashed; refusal for a missing or shadowing companion. One contract per edge: a root-only offer compiles as before;
+  an offer two components need gets one contract each, named by consumer and with distinct ids, plus a root contract
+  when the needs ask for it, except when the root consumer is itself a dependent (one contract, its edge); `neededBy`
+  is the same on all of them; a hosted provider whose consumer runs on another
+  host, or as a service of its own, is refused `HOST_PLACEMENT_INVALID` naming the edge; a consumer placed on the
+  provider's host, or that host itself, compiles.
+- **Runtime bindings:** `IN_PROCESS` without endpoints; host instance name; a component edge of a hosted provider
+  names its consumer in `consumer_instance` and the host in `provider_instance.host`, and a root contract has no
+  `host`; a service binding's component edge names its consumer instance by claim slug; every identity contract gets the same identity values; Kotak's `accountRef` inline and
   `sessionRef` as `secret://` written to `values`, and `maxRows` as `config://` written to `config_refs`; a missing
   deployment key, a fixed-key override, a widening override and a plain-string secret each refused with every failure
   listed; no packaged default ever copied into a binding.

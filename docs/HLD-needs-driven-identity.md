@@ -176,6 +176,12 @@ signed identity contract therefore carries the protected services, and generatio
 them from it rather than from the catalog. A contract without `neededBy` was compiled before this rule
 and is refused with a request to compile again; it is never treated as having no protected services.
 
+**One contract per protected service.** The identity provider's offer has one contract per consumer (DCP HLD-C §6.1,
+one contract per edge; HLD-in-process-component-hosting §4.1): one per protected service and one for the
+composition's need for `identity-context`. Each carries the same `neededBy`, `runtime-bindings` writes the same
+identity values to every one of their bindings, and the rule below checks each. A component reads them with DCP's
+`IdentityBinding.from`, which refuses identity contracts that name two providers or carry different settings.
+
 The audiences must cover the protected services exactly: one audience per protected service, and no
 key for anything else (the identity provider, a service that does not take tokens, or a typo). When no
 selected component needs identity, `audiences` is empty.

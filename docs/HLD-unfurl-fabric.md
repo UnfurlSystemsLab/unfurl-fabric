@@ -85,7 +85,9 @@ apply. Provisioning never starts workloads; runtime apply remains the deploy-emi
    artifacts, and emit delivers an admitted-component overlay. Design: `HLD-in-process-component-hosting.md`.
 6. Substrate profile derivation emits the required runtime profile without secret values.
 7. Compilation writes a light unsigned root DCP contract, the substrate profile, and support/diagnostic compiler
-   envelopes. Each child contract's metadata records `neededBy`: the sorted claim URIs of the other selected components
+   envelopes. Child contracts are one per edge (HLD-in-process-component-hosting §4.1): one per selected component
+   that depends on an offer, naming that component as consumer, and one root contract when the needs ask for the
+   offer or nothing selected depends on it. Each child contract's metadata records `neededBy`: the sorted claim URIs of the other selected components
    whose claims depend on its capability, through a need or an optional dependency, so later steps (for example identity audience coverage,
    HLD-needs-driven-identity §5) read that fact from the signed contract. The full `CompiledContract` remains useful for Fabric explain/replay tooling, but it is not the default
    deployment handoff.

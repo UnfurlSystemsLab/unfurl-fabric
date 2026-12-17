@@ -236,12 +236,19 @@ public final class AssemblyStorageService {
             var identity = entry.claimDescriptor().claim().identity();
             expectedEdges.add(identity.uri() + "|" + identity.version() + "|" + offer.capability() + "|" + offer.version());
         }
+        // One contract per edge (HLD-in-process-component-hosting §4.1): an offer may have one contract per consumer, so
+        // the covered offers must equal the selected ones, and no offer may have two contracts for one consumer.
         Set<String> actualEdges = new HashSet<>();
+        Set<String> consumedOffers = new HashSet<>();
         for (CompositionContract contract : contracts.values()) if (contract.metadata() == null || contract.metadata().childContractIds().isEmpty()) {
             offers.add(contract.binding().providerCapability());
             var provider = contract.parties().provider();
-            require(actualEdges.add(provider.claimUri() + "|" + provider.claimVersion() + "|" + contract.binding().providerCapability()
-                    + "|" + contract.binding().providerCapabilityVersion()), "duplicate capability edge");
+            var consumer = contract.parties().consumer();
+            String offer = provider.claimUri() + "|" + provider.claimVersion() + "|" + contract.binding().providerCapability()
+                    + "|" + contract.binding().providerCapabilityVersion();
+            actualEdges.add(offer);
+            require(consumedOffers.add(offer + "|" + consumer.claimUri() + "|" + consumer.claimVersion()),
+                    "duplicate capability edge");
         }
         require(actualEdges.equals(expectedEdges), "compiled capability edges differ from selected claims");
         for (var offer : source.claim().offers())

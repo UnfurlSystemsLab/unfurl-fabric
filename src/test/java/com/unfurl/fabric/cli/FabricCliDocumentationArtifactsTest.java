@@ -447,10 +447,13 @@ class FabricCliDocumentationArtifactsTest {
             CliTestFixtures.CliRun ok = composition.bindings(out, concat(identityFlags(), "--documentation-visibility", visibility.toString()));
 
             assertThat(ok.exitCode()).as(external ? "external" : "container").withFailMessage(ok.stderr()).isZero();
-            JsonNode identity = binding(YAML.readTree(Files.readAllBytes(out)).path("runtime_binding_set"), "identity-context");
-            assertThat(identity.at("/provider_instance/deployment_kind").asText())
-                    .isEqualToIgnoringCase(external ? "external_saas" : "container");
-            assertThat(identity.at("/provider_instance/base_url").isMissingNode()).isTrue();
+            // One binding per identity contract (the composition's need and each protected service's edge), all alike.
+            List<JsonNode> identity = bindings(YAML.readTree(Files.readAllBytes(out)).path("runtime_binding_set"), "identity-context");
+            assertThat(identity).hasSize(2).allSatisfy(binding -> {
+                assertThat(binding.at("/provider_instance/deployment_kind").asText())
+                        .isEqualToIgnoringCase(external ? "external_saas" : "container");
+                assertThat(binding.at("/provider_instance/base_url").isMissingNode()).isTrue();
+            });
             Path report = root.resolve("report.json");
             assertThat(composition.run("documentation-check", report, concat(identityFlags(), "--documentation-visibility",
                     visibility.toString())).exitCode()).isZero();
@@ -737,10 +740,15 @@ class FabricCliDocumentationArtifactsTest {
 
     /** The single binding whose configuration names this capability. */
     private static JsonNode binding(JsonNode set, String capability) {
-        List<JsonNode> matches = StreamSupport.stream(set.path("runtime_bindings").spliterator(), false)
-                .filter(binding -> capability.equals(binding.at("/configuration/values/capability").asText())).toList();
+        List<JsonNode> matches = bindings(set, capability);
         assertThat(matches).as(capability).hasSize(1);
         return matches.get(0);
+    }
+
+    /** Every binding of a capability, one per contract of its offer (HLD-in-process-component-hosting §4.1). */
+    private static List<JsonNode> bindings(JsonNode set, String capability) {
+        return StreamSupport.stream(set.path("runtime_bindings").spliterator(), false)
+                .filter(binding -> capability.equals(binding.at("/configuration/values/capability").asText())).toList();
     }
 
     /** The detail of the malformed-manifest skip recorded for a jar. */

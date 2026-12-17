@@ -156,6 +156,146 @@ class HostedComponentPipelineTest {
                 .hasMessageContaining("com/unfurl/dcp/host/Evil.class");
     }
 
+    /**
+     * One contract per edge (HLD-in-process-component-hosting §4.1): the broker adapter needs the record store, both
+     * placed on the agent host. The store's offer, needed only by the adapter, has one contract naming the adapter as
+     * consumer and no root contract; the adapter's offer, asked for by the needs and needed by nobody, keeps its root
+     * contract consumed by the host.
+     */
+    @Test
+    void writesOneContractPerEdgeForComponentsOnOneHost() throws Exception {
+        writeHost();
+        writeHostedNeeding(List.of("record.store@v1"));
+        writeStore();
+
+        CatalogScanReport scan = new CatalogScanner().scan(catalog);
+        CompiledContract compiled = CliSupport.compileCandidate(candidate(scan.catalog().entries()), need(), "EXACT").contract();
+
+        List<CompositionContract> store = children(compiled, "record.store");
+        assertThat(store).singleElement().satisfies(edge -> {
+            assertThat(edge.parties().consumer()).isEqualTo(new Party(URI.create("urn:example:broker-adapter"), "1.0.0"));
+            assertThat(edge.metadata().extensions().get(ContractCompiler.EXT_NEEDED_BY)).isEqualTo(List.of("urn:example:broker-adapter"));
+        });
+        assertThat(children(compiled, "broker.read")).singleElement()
+                .satisfies(root -> assertThat(root.parties().consumer()).isEqualTo(new Party(URI.create("urn:example:agent-host"), "1.0.0")));
+    }
+
+    /**
+     * An offer the needs ask for and a component needs has two contracts: the root one consumed by the provider's host
+     * and the component edge, with distinct ids and the same {@code neededBy}.
+     */
+    @Test
+    void writesARootContractBesideTheEdgeWhenTheNeedsAskForTheOffer() throws Exception {
+        writeHost();
+        writeHostedNeeding(List.of("record.store@v1"));
+        writeStore();
+
+        CatalogScanReport scan = new CatalogScanner().scan(catalog);
+        Need need = Need.ofRequiredCapabilities(CapabilityRequirement.requiredOf("broker.read", "^1"),
+                CapabilityRequirement.requiredOf("record.store", "^1"));
+        CompiledContract compiled = CliSupport.compileCandidate(candidate(scan.catalog().entries()), need, "EXACT").contract();
+
+        List<CompositionContract> store = children(compiled, "record.store");
+        assertThat(store).extracting(contract -> contract.parties().consumer().claimUri().toString())
+                .containsExactly("urn:example:agent-host", "urn:example:broker-adapter");
+        assertThat(store).extracting(CompositionContract::contractId).doesNotHaveDuplicates();
+        assertThat(store).extracting(contract -> contract.metadata().extensions().get(ContractCompiler.EXT_NEEDED_BY))
+                .containsOnly(List.of("urn:example:broker-adapter"));
+    }
+
+    /**
+     * When the root consumer is itself a dependent (the host needs the store it hosts, and the needs ask for the store),
+     * its edge contract serves it: one contract for the offer, never two for the same offer and consumer.
+     */
+    @Test
+    void writesNoRootContractBesideTheRootConsumersOwnEdge() throws Exception {
+        writeJar(catalog.resolve("agent-host.jar"), Map.of(CatalogScanner_MANIFEST, manifest("urn:example:agent-host", HOST,
+                "agent.run", "REMOTE_HTTP", "  component_host:\n    registrar_shape: " + SHAPE
+                        + "\n    shared_api_prefixes: [com.unfurl.foundry.substrate.]\n", List.of("record.store@v1"))
+                .getBytes(StandardCharsets.UTF_8)));
+        writeHosted(List.of());
+        writeStore();
+
+        CatalogScanReport scan = new CatalogScanner().scan(catalog);
+        Need need = Need.ofRequiredCapabilities(CapabilityRequirement.requiredOf("broker.read", "^1"),
+                CapabilityRequirement.requiredOf("record.store", "^1"));
+        CompiledContract compiled = CliSupport.compileCandidate(candidate(scan.catalog().entries()), need, "EXACT").contract();
+
+        assertThat(children(compiled, "record.store")).singleElement().satisfies(edge -> {
+            assertThat(edge.parties().consumer()).isEqualTo(new Party(URI.create("urn:example:agent-host"), "1.0.0"));
+            assertThat(ContractCompiler.isComponentEdge(edge)).isTrue();
+        });
+    }
+
+    /** A service of its own cannot reach an in-process provider, so compile refuses the edge, naming it. */
+    @Test
+    void refusesAComponentEdgeThatLeavesTheProvidersHost() throws Exception {
+        writeHost();
+        writeHosted(List.of());
+        writeStore();
+        writeJar(catalog.resolve("dashboard.jar"), Map.of(CatalogScanner_MANIFEST, manifest("urn:example:dashboard",
+                "com.example:dashboard:1.0.0", "dashboard.view", "REMOTE_HTTP", "", List.of("record.store@v1"))
+                .getBytes(StandardCharsets.UTF_8)));
+
+        CatalogScanReport scan = new CatalogScanner().scan(catalog);
+
+        assertThatThrownBy(() -> CliSupport.compileCandidate(candidate(scan.catalog().entries()), need(), "EXACT"))
+                .hasMessageContaining("HOST_PLACEMENT_INVALID: urn:example:record-store (record.store) is in-process on "
+                        + HOST + " but its consumer urn:example:dashboard runs as a service of its own");
+    }
+
+    /**
+     * Through the CLI, a component edge's binding names its consumer and, in {@code provider_instance.host}, the host;
+     * the root contract's binding names the host as consumer and carries no {@code host}, as before. The planner selects
+     * only what the needs ask for, so the store is in the needs and its offer has both contracts.
+     */
+    @Test
+    void bindsAComponentEdgeWithItsConsumerAndHost(@TempDir Path work) throws Exception {
+        writeHost();
+        writeHostedNeeding(List.of("record.store@v1"));
+        writeStore();
+        Path needs = Files.writeString(work.resolve("needs.yaml"), """
+                requiredCapabilities:
+                  - capability: broker.read
+                    capabilityVersion: ^1
+                  - capability: agent.run
+                    capabilityVersion: ^1
+                  - capability: record.store
+                    capabilityVersion: ^1
+                """);
+        Path compiled = work.resolve("compiled.yaml");
+        assertExit(0, CliTestFixtures.run("compile", "--catalog", catalog.toString(), "--needs", needs.toString(), "--out", compiled.toString()));
+        var keys = com.unfurl.fabric.signing.SigningTestFixtures.generateEcKeyPair();
+        Path privateKey = com.unfurl.fabric.signing.SigningTestFixtures.writePrivateKeyPem(work, "key.pem", keys.getPrivate());
+        Path publicKey = com.unfurl.fabric.signing.SigningTestFixtures.writePublicKeyPem(work, "pub.pem", keys.getPublic());
+        Path signed = work.resolve("signed.yaml");
+        assertExit(0, CliTestFixtures.run("sign", "--contract", compiled.toString(), "--key", privateKey.toString(),
+                "--public-key", publicKey.toString(), "--out", signed.toString()));
+        Path bindings = work.resolve("runtime-binding.yaml");
+        assertExit(0, CliTestFixtures.run("runtime-bindings", "--signed-contract", signed.toString(), "--out", bindings.toString(),
+                "--catalog", catalog.toString(), "--service-base-url", "urn:example:agent-host=http://agent-host:7979"));
+
+        var set = com.unfurl.dcp.runtimebinding.RuntimeBindingCodec.read(Files.readAllBytes(bindings));
+        var store = set.runtimeBindings().stream()
+                .filter(binding -> binding.providerInstance().componentUri().equals(URI.create("urn:example:record-store")))
+                .collect(java.util.stream.Collectors.toMap(binding -> binding.consumerInstance().componentUri().toString(),
+                        binding -> binding));
+        assertThat(store).containsOnlyKeys("urn:example:broker-adapter", "urn:example:agent-host");
+        var edge = store.get("urn:example:broker-adapter");
+        assertThat(edge.consumerInstance().instanceName()).isEqualTo("urn-example-broker-adapter");
+        assertThat(edge.providerInstance().host())
+                .isEqualTo(new com.unfurl.dcp.runtimebinding.ProviderHost(URI.create("urn:example:agent-host"), "1.0.0"));
+        assertThat(store.get("urn:example:agent-host").providerInstance().host()).isNull();
+        assertThat(edge.contractId()).isNotEqualTo(store.get("urn:example:agent-host").contractId());
+        var adapter = set.runtimeBindings().stream()
+                .filter(binding -> binding.providerInstance().componentUri().equals(URI.create("urn:example:broker-adapter")))
+                .toList();
+        assertThat(adapter).singleElement().satisfies(root -> {
+            assertThat(root.consumerInstance().componentUri()).isEqualTo(URI.create("urn:example:agent-host"));
+            assertThat(root.providerInstance().host()).isNull();
+        });
+    }
+
     /** With two hosts and no policy, placement is ambiguous and nothing is compiled. */
     @Test
     void refusesAnAmbiguousHost() throws Exception {
@@ -412,6 +552,20 @@ class HostedComponentPipelineTest {
         writeHosted(companions, null);
     }
 
+    /** Writes the broker adapter, hosted and without companions, with the given claim needs. */
+    private void writeHostedNeeding(List<String> needs) throws IOException {
+        String manifest = manifest("urn:example:broker-adapter", HOSTED, "broker.read", "IN_PROCESS",
+                "  hosted_activation:\n    registrar_shapes: [" + SHAPE + "]\n    companions: []\n", needs);
+        writeJar(catalog.resolve("broker-adapter.jar"), Map.of(CatalogScanner_MANIFEST, manifest.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /** Writes a hosted record store offering {@code record.store}, placed like the adapter. */
+    private void writeStore() throws IOException {
+        String manifest = manifest("urn:example:record-store", "com.example:record-store:1.0.0", "record.store", "IN_PROCESS",
+                "  hosted_activation:\n    registrar_shapes: [" + SHAPE + "]\n    companions: []\n");
+        writeJar(catalog.resolve("record-store.jar"), Map.of(CatalogScanner_MANIFEST, manifest.getBytes(StandardCharsets.UTF_8)));
+    }
+
     /** Writes the hosted component's jar, with a packaged {@code META-INF/unfurl-config.yaml} when one is given. */
     private void writeHosted(List<String> companions, String packagedConfig) throws IOException {
         String list = companions.isEmpty() ? "[]" : "[" + String.join(", ", companions) + "]";
@@ -453,6 +607,11 @@ class HostedComponentPipelineTest {
         return file;
     }
 
+    /** Every child contract of a capability, in compile order (per offer: the root contract, then each consumer's). */
+    private static List<CompositionContract> children(CompiledContract compiled, String capability) {
+        return compiled.childContracts().stream().filter(c -> c.binding().providerCapability().equals(capability)).toList();
+    }
+
     private static CompositionContract child(CompiledContract compiled, String capability) {
         return compiled.childContracts().stream().filter(c -> c.binding().providerCapability().equals(capability)).findFirst().orElseThrow();
     }
@@ -468,6 +627,12 @@ class HostedComponentPipelineTest {
 
     /** A schema-valid manifest with one offer and the given extra catalog lines. */
     private static String manifest(String uri, String coordinates, String capability, String mode, String catalogExtra) {
+        return manifest(uri, coordinates, capability, mode, catalogExtra, List.of());
+    }
+
+    /** As above, with the claim's needs. */
+    private static String manifest(String uri, String coordinates, String capability, String mode, String catalogExtra,
+                                   List<String> needs) {
         return """
                 claim:
                   identity:
@@ -488,7 +653,7 @@ class HostedComponentPipelineTest {
                       rationale: not our concern
                       owned_by: customer-idp
                   dependencies:
-                    needs: []
+                    needs: %s
                   offers:
                     - capability: %s
                       description: example offer
@@ -508,6 +673,7 @@ class HostedComponentPipelineTest {
                   binding:
                     default_mode: %s
                     supported_modes: [%s]
-                %s""".formatted(uri, capability, coordinates, mode, mode, catalogExtra);
+                %s""".formatted(uri, needs.isEmpty() ? "[]" : "[\"" + String.join("\", \"", needs) + "\"]",
+                capability, coordinates, mode, mode, catalogExtra);
     }
 }
