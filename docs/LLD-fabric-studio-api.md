@@ -391,9 +391,32 @@ Layout is UI state and must not be used as a contract validity source.
 `REPLACE_COMPONENT` must name an entry of the tenant catalog that carries a claim:
 - an unknown entry is `CATALOG_ENTRY_NOT_FOUND`;
 - an entry without a claim is `CATALOG_ENTRY_NOT_ADMITTED`. No catalog source holds one any more, active or earlier
-  (*What a catalog entry is*), so this check guards the invariant rather than a reachable case.
+  (*What a catalog entry is*), so this check guards the invariant rather than a reachable case;
+- an entry whose claim has the `identity.uri` of a component the draft already holds is `COMPONENT_IDENTITY_AMBIGUOUS`
+  (DCP HLD-C2 A.2, one component per identity). The version and artifact do not matter: two builds of one component,
+  or a launcher that carries another component's claim, are the same provider, so every contract naming it would be
+  ambiguous and the host refuses the second. The details name the identity, the entry being added, the draft
+  component that already claims it, and the fix: `catalog entry '<new>' claims <uri> <version>, which draft component
+  '<held>' already claims (<version>); a composition holds one component per identity, so every contract naming it
+  would be ambiguous. Keep one: replace '<held>' with '<new>' (REPLACE_COMPONENT), or remove '<held>' first`. For
+  `REPLACE_COMPONENT` the replaced component no longer counts, so replacing a component with another build of itself
+  is accepted. Adding an entry the draft already holds changes nothing and is not a conflict, and neither is an
+  entry that is the same artifact (the same coordinates and SHA-256) as a held one: catalog aliases of one pinned
+  artifact are one component (*Attribution*, below). Each component's identity is read from its own claim, as compile
+  reads it, never from its catalog id.
 
-An authoring proposal refused this way is a `gap` naming the entry and the reason.
+An authoring proposal refused this way is a `gap` naming the entry and the reason. A proposal's component intents are
+checked in order against the draft as the earlier ones leave it, so a proposal that would bring a second component of
+one identity is a gap with the `COMPONENT_IDENTITY_AMBIGUOUS` details.
+
+**A draft that already holds two components of one identity** (accepted before this rule):
+- **Projection.** The session projection draws both and warns once per identity that more than one distinct artifact
+  claims:
+  `COMPONENT_IDENTITY_AMBIGUOUS: '<a>', '<b>' claim <uri>; a composition holds one component per identity; remove or
+  replace all but one`. Views carry the same words as an `ERROR` diagnostic of that code.
+- **Compile and resolution refuse it** with `NO_MATCH` and a `COMPONENT_IDENTITY_AMBIGUOUS` conflict (below), the
+  same gate in Studio, the CLI and assembly storage (`CandidateValidator`).
+- **Removal and replacement are allowed**, so the operator can keep the one they want.
 
 So a draft never gains a component that could not compile.
 
@@ -1218,7 +1241,9 @@ add:
   - **`UNMET_NEED`:** `reasonCode` is the `UnmetCapabilityRequirement.Reason` value (`NOT_IN_CATALOG`,
     `VERSION_NOT_OFFERED`, `OFFER_DETAILS_UNSATISFIED`, `REJECTED_BY_TRUST_POLICY`).
   - **`CONFLICT`:** `reasonCode` names the `Conflict` variant (`MISSING_CAPABILITY`, `VERSION`, `OFFER_DETAIL`,
-    `ARTIFACT`, `REFUSAL`, `BINDING`, `DEPENDENCY`, `CHILD_CLAIM`, `CHILD_CLAIM_CYCLE`).
+    `ARTIFACT`, `REFUSAL`, `BINDING`, `DEPENDENCY`, `CHILD_CLAIM`, `CHILD_CLAIM_CYCLE`,
+    `COMPONENT_IDENTITY_AMBIGUOUS`). An identity conflict's message names the identity and every selected component
+    that claims it, by coordinates and artifact hash.
   - **Optional fields:** `capability` is set when the cause names one. `componentCoordinates` is set for `DEPENDENCY`,
     naming the component whose claim declares the unresolved dependency, and for `CHILD_CLAIM`, naming the aggregate
     whose required child is missing.

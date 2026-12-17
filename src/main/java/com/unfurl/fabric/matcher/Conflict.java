@@ -19,7 +19,8 @@ public sealed interface Conflict
                 Conflict.BindingConflict,
                 Conflict.DependencyConflict,
                 Conflict.ChildClaimConflict,
-                Conflict.ChildClaimCycleConflict {
+                Conflict.ChildClaimCycleConflict,
+                Conflict.IdentityConflict {
 
     /** @return the human-readable explanation of the conflict. */
     String detail();
@@ -177,6 +178,33 @@ public sealed interface Conflict
         public ChildClaimCycleConflict(List<String> components) {
             this(components, String.join(", ", components)
                     + " name each other as children, so an aggregate would contain itself; remove a child reference to break the cycle");
+        }
+    }
+
+    /**
+     * More than one selected component claims one identity (DCP HLD-C2 A.2, one component per identity): their claims
+     * share an {@code identity.uri}, whatever their versions or artifacts. They are the same provider, so every contract
+     * naming it would be ambiguous and a host refuses the second. It is a conflict, never resolved by choosing between
+     * them: the operator keeps one.
+     *
+     * @param identityUri the shared {@code identity.uri}.
+     * @param components  every selected component that claims it, as {@code coordinates (sha256:<12 hex>)}, sorted.
+     * @param detail      human-readable explanation.
+     */
+    record IdentityConflict(String identityUri, List<String> components, String detail) implements Conflict {
+        /** The code this conflict carries wherever it is reported: compile reasons, intent refusals and warnings. */
+        public static final String CODE = "COMPONENT_IDENTITY_AMBIGUOUS";
+
+        /** Compact constructor: freezes the members. */
+        public IdentityConflict {
+            components = components == null ? List.of() : List.copyOf(components);
+        }
+
+        /** Convenience constructor deriving the detail message. */
+        public IdentityConflict(String identityUri, List<String> components) {
+            this(identityUri, components, identityUri + " is claimed by more than one selected component: "
+                    + String.join(", ", components) + "; a composition holds one component per identity, so every"
+                    + " contract naming it would be ambiguous; remove or replace all but one");
         }
     }
 

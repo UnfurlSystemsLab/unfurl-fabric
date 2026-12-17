@@ -72,6 +72,11 @@ apply. Provisioning never starts workloads; runtime apply remains the deploy-emi
    output as informational, never as a conflict.
    Optional dependencies are not substrate requirements: a `substrate=true` qualifier is honoured only under `needs`.
    Refusal alignment: a concern one selected component refuses becomes required (some selected component must offer a capability of that exact name) when the needs list it under `refusalExpectations`, or when another selected component's peer dependency (a need, not an optional dependency) names it as its capability, that is the part of the dependency URI before `@` and `?`. Matching is exact, never a substring, so a dependency such as `oidc.identity-provider@v1` does not make Foundry's refused `identity` concern required. Externally owned dependencies never make a concern required, because the customer system they name is bound outside the catalog.
+   One component per identity (DCP HLD-C2 A.2): a candidate that selects two components whose claims share an
+   `identity.uri`, whatever their versions or artifacts, is invalid with a `COMPONENT_IDENTITY_AMBIGUOUS` conflict
+   (one artifact selected under several catalog aliases is one component, not two)
+   naming the identity and both components. It is a conflict, never an ambiguity resolved by selection, because both
+   are the same provider. Studio refuses the second such component when it is added (LLD-fabric-studio-api).
 4. Selection either chooses the single valid candidate, applies explicit `--select`, or requires `--auto-select-best` when candidates are ambiguous.
 5. Deployment resolution selects supported runtime shapes and records rejected shapes. Product runtimes such as Flow and Foundry must resolve from their catalog `component_shape_profile`; substrate libraries and adapters may resolve in-process when they are bundled inside those product runtimes.
    [proposed] A component whose catalog block declares `hosted_activation` is admitted at runtime by a selected service

@@ -15,6 +15,8 @@ import java.util.List;
  * @param requiredDependenciesResolved     whether required dependencies resolve.
  * @param refusalsAligned                  whether refusal expectations are satisfied.
  * @param bindingsCompatible               whether binding preferences are compatible.
+ * @param identitiesUnique                 whether every selected component claims a different identity (DCP HLD-C2
+ *                                         A.2, one component per identity).
  * @param conflicts                        the conflicts explaining any failed gate.
  */
 public record CandidateValidity(
@@ -23,6 +25,7 @@ public record CandidateValidity(
         boolean requiredDependenciesResolved,
         boolean refusalsAligned,
         boolean bindingsCompatible,
+        boolean identitiesUnique,
         List<Conflict> conflicts
 ) {
     /** Compact constructor: defensively copies the conflicts list. */
@@ -38,6 +41,7 @@ public record CandidateValidity(
                 && versionConstraintsSatisfied
                 && requiredDependenciesResolved
                 && refusalsAligned
-                && bindingsCompatible;
+                && bindingsCompatible
+                && identitiesUnique;
     }
 }

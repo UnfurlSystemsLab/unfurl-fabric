@@ -30,6 +30,43 @@ class CandidateValidatorTest {
         assertThat(validity.conflicts()).isEmpty();
     }
 
+    /**
+     * One component per identity (DCP HLD-C2 A.2): two selected components whose claims share an identity, here one
+     * component and a launcher carrying its claim under other coordinates and bytes, fail the gate with one conflict that
+     * names the identity and both, told apart by artifact hash; the typed reason carries COMPONENT_IDENTITY_AMBIGUOUS.
+     */
+    @Test
+    void twoComponentsOfOneIdentityAreAConflict() {
+        CatalogEntry foundry = FabricTestFixtures.entry("foundry", "agent.run");
+        CatalogEntry launcher = new CatalogEntry(
+                new com.unfurl.fabric.artifact.ArtifactDescriptor("com.unfurl:foundry-launcher:1.0.0", "jar", "test",
+                        "sha256:" + "b".repeat(64), null),
+                foundry.claimDescriptor(), foundry.metadata(), null);
+        CatalogEntry storage = FabricTestFixtures.entry("storage-s3", "storage.put");
+        Need need = Need.ofRequiredCapabilities(CapabilityRequirement.requiredOf("agent.run", "^1"));
+
+        CandidateValidity validity = validator.validate(List.of(foundry, storage, launcher), need);
+
+        assertThat(validity.isValid()).isFalse();
+        assertThat(validity.identitiesUnique()).isFalse();
+        assertThat(validity.conflicts()).filteredOn(Conflict.IdentityConflict.class::isInstance).singleElement()
+                .satisfies(conflict -> {
+                    Conflict.IdentityConflict identity = (Conflict.IdentityConflict) conflict;
+                    assertThat(identity.identityUri()).isEqualTo("urn:unfurl:test:foundry");
+                    assertThat(identity.components()).hasSize(2)
+                            .anySatisfy(component -> assertThat(component).startsWith("com.unfurl:foundry:1.0.0 (sha256:"))
+                            .contains("com.unfurl:foundry-launcher:1.0.0 (sha256:bbbbbbbbbbbb)");
+                    assertThat(identity.detail()).contains("one component per identity").contains("remove or replace all but one");
+                });
+        assertThat(NoMatchExplanation.draftCauses(validity.conflicts()))
+                .anySatisfy(reason -> assertThat(reason.reasonCode()).isEqualTo("COMPONENT_IDENTITY_AMBIGUOUS"));
+        assertThat(validator.validate(List.of(foundry, storage), need).identitiesUnique())
+                .as("different identities pass the gate").isTrue();
+        CatalogEntry alias = new CatalogEntry(foundry.artifact(), foundry.claimDescriptor(), foundry.metadata(), null);
+        assertThat(validator.validate(List.of(foundry, alias), need).identitiesUnique())
+                .as("one artifact selected under two catalog names is one component").isTrue();
+    }
+
     @Test
     void requiredCapabilitiesAndArtifactConstraintsAreValidityGates() {
         CatalogEntry entry = FabricTestFixtures.entry("storage-s3", "storage.put");
